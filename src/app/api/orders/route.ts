@@ -7,7 +7,7 @@ import {
   GOLD_DETAILS, ORDER_STATUSES, isDiaCertification,
   type DiaCertification, type OrderStatus,
 } from "@/lib/memoFormat";
-import { formatShapes, parseShapes } from "@/lib/pdConfig";
+import { joinShapes } from "@/lib/pdConfig";
 import { currentSession } from "@/lib/currentUser";
 import { approvalStartFor, approvalStartNote } from "@/lib/orderApproval";
 import { orderFromQuotation } from "@/lib/quotationToOrder";
@@ -179,16 +179,15 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   }
 
   // One shape or several: a piece set with round and pear is one order, not
-  // two. Read through the same parser the form writes them with, so anything
-  // that is not a shape on the list falls out here rather than being stored.
-  const shapes = parseShapes(str(src.diaShape, 200));
-  if (!shapes.length) {
+  // two. The shapes on the list are ticked; a shape the list does not have is
+  // written in by hand, and both are kept on the one line.
+  const diaShape = joinShapes(str(src.diaShape, 300));
+  if (!diaShape) {
     return NextResponse.json(
-      { error: "Tick at least one diamond shape." },
+      { error: "Tick at least one diamond shape, or write the shape in the box under the list." },
       { status: 400 }
     );
   }
-  const diaShape = formatShapes(shapes);
 
   const diamondCts = num(src.diamondCts);
   if (!diamondCts) {

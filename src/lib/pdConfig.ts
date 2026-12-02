@@ -40,6 +40,27 @@ export function formatShapes(shapes: string[]): string {
   return shapes.join(", ");
 }
 
+// Shapes written in by hand because the list above does not have them: a long
+// cushion, a half moon, a kite. Everything on the line that is not one of the
+// listed shapes, as it was written, without repeats, and kept short, so the
+// order's one line of shapes can carry both kinds.
+export function otherShapes(raw: string): string[] {
+  const listed = new Set(DIA_SHAPES.map((shape) => shape.toLowerCase()));
+  const out: string[] = [];
+  for (const part of (raw || "").split(",")) {
+    const shape = part.trim().replace(/\s+/g, " ").slice(0, 40);
+    if (!shape || listed.has(shape.toLowerCase())) continue;
+    if (out.some((o) => o.toLowerCase() === shape.toLowerCase())) continue;
+    out.push(shape);
+  }
+  return out.slice(0, 8);
+}
+
+// The ticked shapes in list order, then the written ones as written.
+export function joinShapes(raw: string): string {
+  return formatShapes([...parseShapes(raw), ...otherShapes(raw)]);
+}
+
 export const GOLD_PURITIES = ["14KT", "18KT", "10KT", "9KT", "22KT"];
 
 export const GOLD_COLORS = ["White Gold", "Yellow Gold", "Rose Gold"];

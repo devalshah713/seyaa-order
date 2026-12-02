@@ -11,7 +11,7 @@ import { useRouter } from "next/navigation";
 import Link from "next/link";
 import Picker from "@/components/Picker";
 import { DIA_CERTIFICATIONS, GOLD_DETAILS } from "@/lib/memoFormat";
-import { DIA_SHAPES, formatShapes, parseShapes } from "@/lib/pdConfig";
+import { DIA_SHAPES, formatShapes, otherShapes, parseShapes } from "@/lib/pdConfig";
 import { photoSrc, uploadToCloudinary } from "@/lib/cloudinary";
 import { readReply } from "@/lib/readReply";
 
@@ -24,6 +24,8 @@ const BLANK = {
   pcs: "1",
   size: "",
   diaShape: "",
+  // A shape the list does not have, written in by hand.
+  otherShape: "",
   diamondCts: "",
   diaCertification: "",
   sieveSize: "",
@@ -48,7 +50,16 @@ export default function NewOrderForm({
   fromCad?: { id: string; no: string };
 } = {}) {
   const router = useRouter();
-  const [f, setF] = useState(() => ({ ...BLANK, ...(prefill || {}) }));
+  const [f, setF] = useState(() => {
+    const start = { ...BLANK, ...(prefill || {}) };
+    // A prefilled line can hold a shape the list does not have; it goes in the
+    // written box rather than being lost.
+    return {
+      ...start,
+      diaShape: formatShapes(parseShapes(start.diaShape)),
+      otherShape: start.otherShape || otherShapes(start.diaShape).join(", "),
+    };
+  });
   const [categories, setCategories] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -126,7 +137,9 @@ export default function NewOrderForm({
       return ["Enter the quantity in pieces. It must be a whole number, at least 1.", "o-pcs"];
     }
     if (!f.size.trim()) return ["Enter the size, for example 7 INCH or US7.", "o-size"];
-    if (!shapes.length) return ["Tick at least one diamond shape.", "o-shape"];
+    if (!shapes.length && !otherShapes(f.otherShape).length) {
+      return ["Tick at least one diamond shape, or write the shape in the box under the list.", "o-shape"];
+    }
     if (!(Number(f.diamondCts) > 0)) {
       return ["Enter the approximate diamond weight in carats.", "o-cts"];
     }
@@ -147,7 +160,13 @@ export default function NewOrderForm({
       const res = await fetch("/api/orders", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(fromCad ? { ...f, fromCadId: fromCad.id } : f),
+        body: JSON.stringify({
+          ...f,
+          // The ticks and the written shapes travel as the one line an order
+          // keeps them in.
+          diaShape: [f.diaShape, f.otherShape].filter((s) => s.trim()).join(", "),
+          ...(fromCad ? { fromCadId: fromCad.id } : {}),
+        }),
       });
       const data = await readReply(res, "Could not save the order.");
       const order = data.order as { id?: string } | undefined;
@@ -355,6 +374,16 @@ export default function NewOrderForm({
                   </label>
                 ))}
               </div>
+              <label className="field shape-other" htmlFor="o-shape-other">
+                <span>Shape not in the list <em>(write it here; put a comma between two)</em></span>
+                <input
+                  id="o-shape-other"
+                  value={f.otherShape}
+                  maxLength={200}
+                  placeholder="For example Long Cushion, Half Moon"
+                  onChange={(e) => set("otherShape", e.target.value)}
+                />
+              </label>
             </div>
             <label className="field" htmlFor="o-cts">
               <span>Approximate diamond weight (cts) <em className="need">must be filled</em></span>

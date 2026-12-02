@@ -2286,6 +2286,9 @@ table.ch-table tbody tr { cursor: default; }
   gap: 6px 14px;
   margin-top: 6px;
 }
+/* The box for a shape the list does not have, under the ticks. */
+.shape-other { margin: 12px 0 0; }
+
 .shape-opt {
   display: flex;
   align-items: center;
