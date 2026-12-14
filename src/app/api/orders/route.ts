@@ -1,13 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
   changeCadRequest, createOrder, getCadRequest, getQuotation, listOrders,
-  listPartyNames, updateQuotation,
+  updateQuotation,
 } from "@/lib/memoStore";
-import {
-  GOLD_DETAILS, ORDER_STATUSES, isDiaCertification,
-  type DiaCertification, type OrderStatus,
-} from "@/lib/memoFormat";
-import { joinShapes } from "@/lib/pdConfig";
+import { ORDER_STATUSES, type OrderStatus } from "@/lib/memoFormat";
+import { checkOrderFields, str } from "@/lib/orderFields";
 import { currentSession } from "@/lib/currentUser";
 import { approvalStartFor, approvalStartNote } from "@/lib/orderApproval";
 import { orderFromQuotation } from "@/lib/quotationToOrder";
@@ -18,20 +15,6 @@ export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
 const VALID = new Set<string>(ORDER_STATUSES.map((s) => s.value));
-
-function str(v: unknown, max = 120): string {
-  return typeof v === "string" ? v.trim().slice(0, max) : "";
-}
-function num(v: unknown): number {
-  const n = typeof v === "number" ? v : parseFloat(String(v ?? "").replace(/[^0-9.]/g, ""));
-  return isFinite(n) && n > 0 ? n : 0;
-}
-
-// An uploaded picture comes back as a URL, and a browser has to be able to
-// open it again later, so that is the one thing checked.
-function isLink(v: string): boolean {
-  return /^https?:\/\/\S+$/i.test(v);
-}
 
 export async function GET(): Promise<NextResponse> {
   try {
@@ -136,108 +119,13 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     madeFrom = `Made from CAD request ${cad.cadNo}.`;
   }
 
-  // Every one of these is checked here and not only in the page. The page can
-  // be bypassed; this cannot.
-  const productName = str(src.productName);
-  if (!productName) {
-    return NextResponse.json(
-      { error: "Write what is being made, in words." },
-      { status: 400 }
-    );
+  // Every box is checked by the same function the edit uses, so writing an
+  // order and correcting one cannot disagree. See checkOrderFields().
+  const checked = await checkOrderFields(src);
+  if (!checked.ok) {
+    return NextResponse.json({ error: checked.error }, { status: checked.status });
   }
-
-  const category = str(src.category, 80);
-  if (!category) {
-    return NextResponse.json({ error: "Choose a category." }, { status: 400 });
-  }
-
-  const goldColor = str(src.goldColor, 40).toUpperCase();
-  if (!goldColor) {
-    return NextResponse.json({ error: "Choose the gold details." }, { status: 400 });
-  }
-  if (!GOLD_DETAILS.includes(goldColor)) {
-    return NextResponse.json(
-      { error: "Choose the gold details from the list." },
-      { status: 400 }
-    );
-  }
-
-  const pcs = Math.round(num(src.pcs));
-  if (pcs < 1) {
-    return NextResponse.json(
-      { error: "Enter the quantity in pieces. It must be a whole number, at least 1." },
-      { status: 400 }
-    );
-  }
-
-  const size = str(src.size, 60);
-  if (!size) {
-    return NextResponse.json(
-      { error: "Enter the size, for example 7 INCH or US7." },
-      { status: 400 }
-    );
-  }
-
-  // One shape or several: a piece set with round and pear is one order, not
-  // two. The shapes on the list are ticked; a shape the list does not have is
-  // written in by hand, and both are kept on the one line.
-  const diaShape = joinShapes(str(src.diaShape, 300));
-  if (!diaShape) {
-    return NextResponse.json(
-      { error: "Tick at least one diamond shape, or write the shape in the box under the list." },
-      { status: 400 }
-    );
-  }
-
-  const diamondCts = num(src.diamondCts);
-  if (!diamondCts) {
-    return NextResponse.json(
-      { error: "Enter the approximate diamond weight in carats." },
-      { status: 400 }
-    );
-  }
-
-  const photoPath = str(src.photoPath, 500);
-  if (!photoPath) {
-    return NextResponse.json(
-      { error: "Add the reference picture." },
-      { status: 400 }
-    );
-  }
-  if (!isLink(photoPath)) {
-    return NextResponse.json(
-      { error: "The reference picture did not upload. Try the picture again." },
-      { status: 400 }
-    );
-  }
-
-  // Certified or not: a design is one or the other, and the factory has to be
-  // told which. Compulsory here as well as on the form, like every other
-  // compulsory box, and it changes no figure — see DiaCertification.
-  const diaCertificationRaw = str(src.diaCertification, 20);
-  if (!isDiaCertification(diaCertificationRaw)) {
-    return NextResponse.json(
-      { error: "Choose whether the diamonds are certified." },
-      { status: 400 }
-    );
-  }
-  const diaCertification: DiaCertification = diaCertificationRaw;
-
-  // The category is a controlled list, so a name that is not on it is a typo
-  // or a hand-made request either way.
-  let categories: string[];
-  try {
-    const lists = await listPartyNames(["category"]);
-    categories = (lists.category || []).map((e) => e.name);
-  } catch (err) {
-    return NextResponse.json({ error: msg(err) }, { status: 503 });
-  }
-  if (!categories.includes(category)) {
-    return NextResponse.json(
-      { error: "Choose a category from the list." },
-      { status: 400 }
-    );
-  }
+  const fields = checked.fields;
 
   const status = VALID.has(String(src.status)) ? (src.status as OrderStatus) : "in_production";
 
@@ -259,23 +147,9 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     const order = await createOrder(
       {
         customer: str(src.customer),
-        productName,
-        goldColor,
-        diamondCts,
-        pcs,
+        ...fields,
         stockNo: str(body.stockNo, 20).toUpperCase(),
         status,
-        category,
-        subCategory: str(src.subCategory, 80),
-        subSubCategory: str(src.subSubCategory, 80),
-        size,
-        diaShape,
-        sieveSize: str(src.sieveSize, 60),
-        stonePcs: Math.round(num(src.stonePcs)) || undefined,
-        diaCertification,
-        instructions: str(src.instructions, 1000),
-        photoPath,
-        photoPublicId: str(src.photoPublicId, 200),
         driveLink: "",
         // The stamp. Read off the signed session, never off the body — a
         // request that sends its own enteredBy is ignored, because nothing

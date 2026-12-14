@@ -7,6 +7,7 @@
 // answers back.
 import { useState } from "react";
 import { useRouter } from "next/navigation";
+import Link from "next/link";
 import {
   APPROVAL_LABELS,
   approvalLine,
@@ -23,6 +24,7 @@ export default function OrderApprovalPanel({
   sentBackReason,
   canApprove,
   canResubmit,
+  editHref = "",
 }: {
   id: string;
   approval: OrderApproval;
@@ -31,6 +33,8 @@ export default function OrderApprovalPanel({
   sentBackReason: string;
   canApprove: boolean;
   canResubmit: boolean;
+  // The edit page, when the reader may use it.
+  editHref?: string;
 }) {
   const router = useRouter();
   const [reason, setReason] = useState("");
@@ -82,8 +86,14 @@ export default function OrderApprovalPanel({
           Sent back{stage === "owner" ? " by the owner" : approverName ? ` by ${approverName}` : ""}.
           {sentBackReason ? <> Reason: <b>{sentBackReason}</b></> : null}
           <br />
-          Correct it, then send it in again. It starts the approvals again from
-          the beginning.
+          {/* The person it came back to is pointed straight at the page that
+              fixes it, rather than left to find the Edit button. */}
+          {canResubmit && editHref ? (
+            <><Link href={editHref}>Correct it</Link>, then send it in again.</>
+          ) : (
+            <>Correct it, then send it in again.</>
+          )}{" "}
+          It starts the approvals again from the beginning.
         </p>
       )}
       {approval === "approved" && <p className="hint">This order can go ahead.</p>}

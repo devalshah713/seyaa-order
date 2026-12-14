@@ -6,6 +6,10 @@
 // the next morning. What is deliberately not here: the party, the
 // manufacturer, the design number and a delivery date. The owner puts those on
 // afterwards, and a seller who is shown them fills them in wrongly.
+//
+// The same form edits an order (/orders/[id]/edit), so correcting an order
+// asks exactly the questions writing one did. Given `edit`, it opens filled in
+// with the order and saves to the edit route instead of making a new one.
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
@@ -38,9 +42,23 @@ const BLANK = {
 
 type Field = keyof typeof BLANK;
 
+export type EditTarget = {
+  id: string;
+  orderNo: string;
+  // When the page was opened on the order, so a save over somebody else's
+  // newer change is refused instead of quietly undoing it.
+  updatedAt: string;
+  // A seller correcting a sent-back order: saving also sends it in again.
+  resubmit: boolean;
+  sentBackReason: string;
+  // The party, offered to an admin only. Undefined hides the box.
+  customer?: string;
+};
+
 export default function NewOrderForm({
   prefill,
   fromCad,
+  edit,
 }: {
   // Boxes filled in from an approved CAD request. Everything is still the
   // seller's to check and change before saving.
@@ -48,6 +66,8 @@ export default function NewOrderForm({
   // The request it came from, sent with the order so the order route can mark
   // the request with the order it became.
   fromCad?: { id: string; no: string };
+  // An existing order being corrected.
+  edit?: EditTarget;
 } = {}) {
   const router = useRouter();
   const [f, setF] = useState(() => {
@@ -64,6 +84,12 @@ export default function NewOrderForm({
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState("");
+  const [customer, setCustomer] = useState(edit?.customer ?? "");
+  // Moves on with every save, so a second press after a half-finished one is
+  // not mistaken for somebody else's change.
+  const [seenAt, setSeenAt] = useState(edit?.updatedAt ?? "");
+  // Saved, but not sent in again. The page stays so it can say so.
+  const [savedOnly, setSavedOnly] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const set = (k: Field, v: string) => setF((s) => ({ ...s, [k]: v }));
@@ -156,6 +182,7 @@ export default function NewOrderForm({
     if (problem) { complain(problem[0], problem[1]); return; }
 
     setSaving(true);
+    if (edit) { await saveEdit(edit); return; }
     try {
       const res = await fetch("/api/orders", {
         method: "POST",
@@ -183,14 +210,64 @@ export default function NewOrderForm({
     }
   }
 
+  // The edit's save. Everything the form holds goes, checked by the same
+  // function on the server that checks a new order. Nothing the form does not
+  // show is sent, so nothing it does not show can be changed.
+  async function saveEdit(target: EditTarget) {
+    setSavedOnly(false);
+    try {
+      const res = await fetch(`/api/orders/${encodeURIComponent(target.id)}/edit`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...f,
+          otherShape: undefined,
+          diaShape: [f.diaShape, f.otherShape].filter((s) => s.trim()).join(", "),
+          ...(target.customer !== undefined ? { customer } : {}),
+          updatedAt: seenAt,
+        }),
+      });
+      const data = await readReply(res, "Could not save the changes.");
+      const order = data.order as { updatedAt?: string } | undefined;
+      // 207: the changes are in, the sending in is not. Said, and the page
+      // stays, so pressing the button again tries the sending in again.
+      if (typeof data.error === "string" && data.error) {
+        if (order?.updatedAt) setSeenAt(order.updatedAt);
+        setSavedOnly(true);
+        setError(data.error);
+        setSaving(false);
+        return;
+      }
+      router.push(`/orders/${target.id}`);
+      router.refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not save the changes.");
+      setSaving(false);
+    }
+  }
+
   const photoUrl = photoSrc(f.photoPath);
 
   return (
     <div className="wrap">
       <div className="page-head">
-        <h1>New Order</h1>
-        <Link href="/orders" className="btn">← All orders</Link>
+        <h1>{edit ? `Edit ${edit.orderNo}` : "New Order"}</h1>
+        {edit ? (
+          <Link href={`/orders/${edit.id}`} className="btn">← Back to the order</Link>
+        ) : (
+          <Link href="/orders" className="btn">← All orders</Link>
+        )}
       </div>
+
+      {edit?.resubmit && (
+        <p className="pd-from-order">
+          This order was sent back to you.
+          {edit.sentBackReason ? <> Reason: <b>{edit.sentBackReason}</b></> : null}
+          <br />
+          Correct it below. Saving sends it in again, and the approvals start
+          again from the beginning.
+        </p>
+      )}
 
       {fromCad && (
         <p className="pd-from-order">
@@ -212,7 +289,9 @@ export default function NewOrderForm({
               value={f.productName}
               onChange={(e) => set("productName", e.target.value)}
               placeholder="50PTS EACH OVAL BEZEL TENNIS BRACELET"
-              autoFocus
+              // Not when editing: on a phone it opens the keyboard over the
+              // order the person came to read.
+              autoFocus={!edit}
             />
           </label>
           <p className="group-hint">
@@ -449,6 +528,17 @@ export default function NewOrderForm({
               placeholder="optional"
             />
           </label>
+          {edit?.customer !== undefined && (
+            <label className="field" htmlFor="o-party">
+              <span>Party <em>(optional; only an admin sees this box)</em></span>
+              <input
+                id="o-party"
+                value={customer}
+                onChange={(e) => setCustomer(e.target.value)}
+                placeholder="optional"
+              />
+            </label>
+          )}
           <label className="field" htmlFor="o-notes">
             <span>Special instructions <em>(optional)</em></span>
             <textarea
@@ -462,15 +552,35 @@ export default function NewOrderForm({
 
         <div className="actions">
           <button type="submit" className="btn btn-primary" disabled={saving || uploading}>
-            {saving ? "Saving…" : "Save order"}
+            {saving
+              ? "Saving…"
+              : !edit
+              ? "Save order"
+              : edit.resubmit
+              ? savedOnly ? "Send in again" : "Save and send in again"
+              : "Save changes"}
           </button>
         </div>
         {error && <p className="save-error">{error}</p>}
-        <p className="hint">
-          The order number, the time and your username are added by the portal.
-          <br />
-          The party, the manufacturer and the design number are put on afterwards.
-        </p>
+        {savedOnly && edit && (
+          <p className="hint">
+            <Link href={`/orders/${edit.id}`}>Open the order</Link>
+          </p>
+        )}
+        {edit ? (
+          <p className="hint">
+            The change is written in the order&rsquo;s notes with your username.
+            <br />
+            The status, the manufacturer and the design number are changed on
+            the order&rsquo;s own page, not here.
+          </p>
+        ) : (
+          <p className="hint">
+            The order number, the time and your username are added by the portal.
+            <br />
+            The party, the manufacturer and the design number are put on afterwards.
+          </p>
+        )}
       </form>
     </div>
   );

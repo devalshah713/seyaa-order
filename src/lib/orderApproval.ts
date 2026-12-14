@@ -87,6 +87,33 @@ export async function approvalStartFor(by: {
   };
 }
 
+// Where a sent-back order restarts when it is sent in again. Used by the Send
+// in again button and by the edit page's "Save and send in again", so the two
+// cannot restart an order in two different places.
+//
+// A send back at either stage starts the chain from the beginning, and the
+// chain is worked out afresh rather than reused: an order corrected after the
+// seller's manager changed goes to whoever approves that seller now.
+//
+// Worked out for the seller when the seller is the one correcting it. An admin
+// correcting somebody else's order must not turn his own place in the firm
+// into theirs, so that case restarts the order on the chain it was already
+// recorded as having.
+export async function resubmitStartFor(
+  order: { enteredBy?: string; approverId?: string; approverName?: string },
+  by: { uid: string; role: string; username?: string }
+): Promise<ApprovalStart> {
+  if (!!order.enteredBy && order.enteredBy === by.username) return approvalStartFor(by);
+  return order.approverId
+    ? {
+        approval: "waiting",
+        stage: "manager",
+        approverId: order.approverId,
+        approverName: order.approverName || "",
+      }
+    : { approval: "waiting", stage: "owner", approverId: "", approverName: "" };
+}
+
 // What to write in the log when an order starts or restarts its chain, so the
 // trail says who it is sitting with in the same words the screen does.
 export function approvalStartNote(start: ApprovalStart, corrected: boolean): string {

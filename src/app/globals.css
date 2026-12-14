@@ -2412,6 +2412,9 @@ table.ch-table tbody tr { cursor: default; }
     display: flex; gap: 8px; flex-wrap: wrap; padding-top: 4px;
   }
   .orders-table .rowbtn { flex: 1 1 auto; min-height: 44px; font-size: 14px; }
+  /* Edit is a link to its own page now, and a link does not centre its word
+     the way a button does. */
+  .orders-table a.rowbtn { display: inline-flex; align-items: center; justify-content: center; }
   .orders-table input.ed { min-height: 44px; margin-bottom: 8px; }
   .orders-table input.ed.num { text-align: left; }
   /* The note strip spans the whole table on a wide screen; as a card it is

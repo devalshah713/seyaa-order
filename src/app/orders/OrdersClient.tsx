@@ -3,7 +3,6 @@ import { useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
-  GOLD_COLORS,
   ORDER_STATUSES,
   approvalLabel,
   approvalLine,
@@ -15,45 +14,6 @@ import {
 } from "@/lib/memoFormat";
 import type { Order } from "@/lib/memoStore";
 import { readReply } from "@/lib/readReply";
-
-type Draft = {
-  customer: string;
-  productName: string;
-  goldColor: string;
-  diamondCts: string;
-  pcs: string;
-  stockNo: string;
-  size: string;
-  instructions: string;
-  status: OrderStatus;
-  comment: string;
-};
-
-const empty: Draft = {
-  customer: "",
-  productName: "",
-  goldColor: "",
-  diamondCts: "",
-  pcs: "1",
-  stockNo: "",
-  size: "",
-  instructions: "",
-  status: "in_production",
-  comment: "",
-};
-
-const draftOf = (o: Order): Draft => ({
-  customer: o.customer || "",
-  productName: o.productName || "",
-  goldColor: o.goldColor || "",
-  diamondCts: o.diamondCts ? String(o.diamondCts) : "",
-  pcs: String(o.pcs || 1),
-  stockNo: o.stockNo || "",
-  size: o.size || "",
-  instructions: o.instructions || "",
-  status: o.status,
-  comment: "", // notes are added from the log, never rewritten by an edit
-});
 
 export type Viewer = { uid: string; username: string; isAdmin: boolean };
 
@@ -69,12 +29,6 @@ export default function OrdersClient({ orders, me }: { orders: Order[]; me: View
   const [q, setQ] = useState("");
   const [error, setError] = useState("");
   const [showDelivered, setShowDelivered] = useState(false);
-
-  // Inline edit: one row at a time, with its own working copy so Cancel
-  // genuinely discards rather than half-applying.
-  const [editingId, setEditingId] = useState("");
-  const [draft, setDraft] = useState<Draft>(empty);
-  const [savingEdit, setSavingEdit] = useState(false);
 
   // Notes panel: one order open at a time.
   const [openNotes, setOpenNotes] = useState("");
@@ -126,8 +80,6 @@ export default function OrdersClient({ orders, me }: { orders: Order[]; me: View
     });
   }, [orders, q, showDelivered]);
 
-  const setD = (patch: Partial<Draft>) => setDraft((d) => ({ ...d, ...patch }));
-
   async function patch(id: string, body: Record<string, unknown>) {
     const res = await fetch(`/api/orders/${id}`, {
       method: "PATCH",
@@ -161,30 +113,10 @@ export default function OrdersClient({ orders, me }: { orders: Order[]; me: View
   }
 
   // Who may still change an order: the owner always, and the seller whose own
-  // order has been sent back to him. See the rule in the PATCH route.
+  // order has been sent back to him. The Edit order page and its save route
+  // hold the same rule; this only decides whether the link is offered.
   const canEdit = (o: Order) =>
     me.isAdmin || (o.enteredBy === me.username && approvalOf(o) === "sent_back");
-
-  function startEdit(o: Order) {
-    setError("");
-    setEditingId(o.id);
-    setDraft(draftOf(o));
-  }
-
-  async function saveEdit(id: string) {
-    setError("");
-    if (!draft.productName.trim()) { setError("Write what is being made."); return; }
-    setSavingEdit(true);
-    try {
-      await patch(id, draft);
-      setEditingId("");
-      router.refresh();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not save the order.");
-    } finally {
-      setSavingEdit(false);
-    }
-  }
 
   async function setStatus(o: Order, status: OrderStatus) {
     setError("");
@@ -226,9 +158,6 @@ export default function OrdersClient({ orders, me }: { orders: Order[]; me: View
 
   return (
     <>
-      <datalist id="gold-colors">
-        {GOLD_COLORS.map((c) => <option key={c} value={c} />)}
-      </datalist>
 
       {waiting.length > 0 && (
         <div className="ord-queue">
@@ -362,64 +291,15 @@ export default function OrdersClient({ orders, me }: { orders: Order[]; me: View
           </thead>
           <tbody>
             {filtered.map((o) => {
-              const editing = editingId === o.id;
               const mark = approvalOf(o);
               return (
-                <tr key={o.id} className={editing ? "editing" : ""}>
+                <tr key={o.id}>
                   <td className="memono">
                     <Link href={`/orders/${o.id}`}>{o.orderNo}</Link>
                     <div className="ev-meta">{stampOf(o)}</div>
                     <div className="ev-meta">by {o.enteredBy || "not recorded"}</div>
                   </td>
 
-                  {editing ? (
-                    <>
-                      <td>
-                        <input className="ed" value={draft.productName}
-                          onChange={(e) => setD({ productName: e.target.value })} placeholder="What is being made" />
-                        <input className="ed" value={draft.customer}
-                          onChange={(e) => setD({ customer: e.target.value })} placeholder="Party" />
-                        <input className="ed" value={draft.stockNo}
-                          onChange={(e) => setD({ stockNo: e.target.value })} placeholder="Stock No. (remake)" />
-                        <input className="ed" value={draft.instructions}
-                          onChange={(e) => setD({ instructions: e.target.value })} placeholder="Special instructions" />
-                      </td>
-                      <td data-label="Gold">
-                        <input className="ed" list="gold-colors" value={draft.goldColor}
-                          onChange={(e) => setD({ goldColor: e.target.value })} placeholder="Gold" />
-                      </td>
-                      <td data-label="Size and shape">
-                        <input className="ed" value={draft.size}
-                          onChange={(e) => setD({ size: e.target.value })} placeholder="Size" />
-                        <div className="ev-meta">{o.diaShape || "shape not set"}</div>
-                      </td>
-                      <td className="num" data-label="Cts">
-                        <input className="ed num" value={draft.diamondCts} inputMode="decimal"
-                          onChange={(e) => setD({ diamondCts: e.target.value })} />
-                      </td>
-                      <td className="num" data-label="Pcs">
-                        <input className="ed num" value={draft.pcs} inputMode="numeric"
-                          onChange={(e) => setD({ pcs: e.target.value })} />
-                      </td>
-                      <td className={`ord-mark m-${mark}`} data-label="Approval">{approvalLabel(o)}</td>
-                      <td data-label="Status">
-                        <select value={draft.status}
-                          onChange={(e) => setD({ status: e.target.value as OrderStatus })}>
-                          {ORDER_STATUSES.map((s) => (
-                            <option key={s.value} value={s.value}>{s.label}</option>
-                          ))}
-                        </select>
-                      </td>
-                      <td className="row-actions">
-                        <button className="rowbtn" onClick={() => saveEdit(o.id)} disabled={savingEdit}>
-                          {savingEdit ? "Saving…" : "Save"}
-                        </button>
-                        <button className="rowbtn" onClick={() => setEditingId("")} disabled={savingEdit}>
-                          Cancel
-                        </button>
-                      </td>
-                    </>
-                  ) : (
                     <>
                       <td>
                         <strong>{o.productName}</strong>
@@ -488,14 +368,13 @@ export default function OrdersClient({ orders, me }: { orders: Order[]; me: View
                             server decides this; these buttons only stop him
                             being offered something that will refuse him. */}
                         {canEdit(o) && (
-                          <button className="rowbtn" onClick={() => startEdit(o)}>Edit</button>
+                          <Link href={`/orders/${o.id}/edit`} className="rowbtn">Edit</Link>
                         )}
                         {me.isAdmin && (
                           <button className="rowbtn danger" onClick={() => remove(o)}>Delete</button>
                         )}
                       </td>
                     </>
-                  )}
                 </tr>
               );
             }).flatMap((rowEl, i) => {

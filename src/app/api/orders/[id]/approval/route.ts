@@ -13,7 +13,7 @@ import { currentSession } from "@/lib/currentUser";
 import { getOrder, setOrderApproval } from "@/lib/memoStore";
 import { stageOf } from "@/lib/memoFormat";
 import {
-  approvalStartFor, approvalStartNote, type ApprovalStart,
+  approvalStartNote, resubmitStartFor, type ApprovalStart,
 } from "@/lib/orderApproval";
 
 export const dynamic = "force-dynamic";
@@ -63,26 +63,10 @@ export async function POST(
         { status: 400 }
       );
     }
-    // A send back at either stage starts the chain from the beginning, and the
-    // chain is worked out afresh rather than reused: an order corrected after
-    // the seller's manager changed goes to whoever approves that seller now.
-    //
-    // Worked out for the seller when the seller is the one correcting it. An
-    // admin correcting somebody else's order must not turn his own place in
-    // the firm into theirs, so that case restarts the order on the chain it
-    // was already recorded as having.
+    // Where it restarts is decided in one place; see resubmitStartFor().
     let start: ApprovalStart;
     try {
-      start = isTheSeller
-        ? await approvalStartFor(session)
-        : order.approverId
-        ? {
-            approval: "waiting",
-            stage: "manager",
-            approverId: order.approverId,
-            approverName: order.approverName || "",
-          }
-        : { approval: "waiting", stage: "owner", approverId: "", approverName: "" };
+      start = await resubmitStartFor(order, session);
     } catch (err) {
       return NextResponse.json({ error: msg(err) }, { status: 503 });
     }

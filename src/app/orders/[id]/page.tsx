@@ -12,6 +12,7 @@ import {
 } from "@/lib/memoFormat";
 import { buildOrderMessage } from "@/lib/orderMessage";
 import { photoSrc } from "@/lib/cloudinary";
+import { canEditOrder } from "@/lib/orderEdit";
 import OrderAssign from "./OrderAssign";
 import OrderApprovalPanel from "./OrderApprovalPanel";
 import OrderMessage from "./OrderMessage";
@@ -41,6 +42,10 @@ export default async function OrderPage(props: { params: Promise<{ id: string }>
   const isAdmin = session?.role === "admin";
   const stage = stageOf(order);
   const approved = approvalOf(order) === "approved";
+  // The same rule the edit route enforces; here it only decides whether the
+  // button is offered.
+  const canEdit = canEditOrder(order, session);
+  const editHref = `/orders/${order.id}/edit`;
 
   // Only an admin is offered the manufacturer list, because only an admin can
   // set it. Reading it for everybody else would be a list nobody can use.
@@ -62,6 +67,7 @@ export default async function OrderPage(props: { params: Promise<{ id: string }>
         <h1>{order.orderNo}</h1>
         <p>{approvalLine(order)} · {orderStatusLabel(order.status)}</p>
         <Link href="/orders" className="btn">← All orders</Link>
+        {canEdit && <Link href={editHref} className="btn">Edit order</Link>}
         <Link href="/orders/new" className="btn btn-primary">New order</Link>
       </div>
 
@@ -163,6 +169,7 @@ export default async function OrderPage(props: { params: Promise<{ id: string }>
             : isAdmin || (!!order.approverId && order.approverId === session?.uid))
         }
         canResubmit={approvalOf(order) === "sent_back" && order.enteredBy === session?.username}
+        editHref={canEdit ? editHref : ""}
       />
 
       <OrderAssign

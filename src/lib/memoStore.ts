@@ -1212,6 +1212,55 @@ export async function updateOrder(
   return db.orders[i];
 }
 
+// The edit page's save. The same merge as updateOrder, so a field the form
+// does not show (where it came from, the manufacturer, the design number, the
+// approval) is carried over untouched, plus two things updateOrder has not got:
+//
+// `refuse` is asked again of the order as it is read for this save, not as it
+// was when the route first looked. An order approved, or changed by somebody
+// else, in the moments between is refused rather than overwritten. Orders have
+// no change counter, so this narrows the gap to the read and write of one save;
+// it cannot close it, and nothing else in the order book does either.
+//
+// `note` is the line in the order's trail saying who changed what, written in
+// the same save so the change and its record cannot come apart.
+export async function editOrder(
+  id: string,
+  patch: Partial<NewOrder>,
+  opts: { note?: { text: string; by: string }; refuse?: (cur: Order) => string }
+): Promise<Order | null | { refused: string }> {
+  const apply = (cur: Order): Order | { refused: string } => {
+    const why = opts.refuse?.({ ...cur, comments: cur.comments || [] }) || "";
+    if (why) return { refused: why };
+    const next = orderWith(cur, patch);
+    if (opts.note?.text) {
+      next.comments = [
+        ...next.comments,
+        { id: randomUUID(), text: opts.note.text, at: next.updatedAt || new Date().toISOString(), by: opts.note.by },
+      ];
+    }
+    return next;
+  };
+
+  if (await useSql()) {
+    const order = await sqlGetOrder(id);
+    if (!order) return null;
+    const next = apply(order);
+    if ("refused" in next) return next;
+    await sqlPutOrder(next);
+    return next;
+  }
+
+  const db = await readDB();
+  const i = db.orders.findIndex((o) => o.id === id);
+  if (i === -1) return null;
+  const next = apply(db.orders[i]);
+  if ("refused" in next) return next;
+  db.orders[i] = next;
+  await writeDB(db);
+  return next;
+}
+
 export async function deleteOrder(id: string): Promise<boolean> {
   if (await useSql()) return sqlDeleteOrder(id);
 
