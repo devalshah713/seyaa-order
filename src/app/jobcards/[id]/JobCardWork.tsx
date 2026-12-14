@@ -37,13 +37,13 @@ export default function JobCardWork({ card, isAdmin }: { card: JobCard; isAdmin:
       <section className="ord-facts jc-facts jc-work">
         <h2>Steps</h2>
         <p className="hint">The same six rows as the printed card. Each is marked done in order.</p>
-        <ol className="jc-steps">
+        <ol className="jc-wsteps">
           {JOB_STEPS.map((s) => {
             const done = steps.find((x) => x.step === s.no);
             const isNext = next === s.no;
             const state = done ? "done" : isNext ? "next" : "later";
             return (
-              <li key={s.no} className={`jc-step jc-step-${state}`}>
+              <li key={s.no} className={`jc-wstep jc-step-${state}`}>
                 <div className="jc-step-head">
                   <span className="jc-step-no">{s.no}</span>
                   <b>{s.label}</b>

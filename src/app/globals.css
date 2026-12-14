@@ -2910,8 +2910,8 @@ table.ch-table tbody tr { cursor: default; }
 .jc-dept-failed { color: #B23A3A; background: color-mix(in srgb, #B23A3A 10%, transparent); }
 
 /* The six steps on the card's page, the same rows as the printed grid. */
-.jc-steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
-.jc-step {
+.jc-wsteps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.jc-wstep {
   border: 1px solid var(--panel-line); border-radius: 9px; padding: 10px 12px;
   background: var(--field-bg); min-width: 0;
 }
@@ -2970,12 +2970,12 @@ div.jc-sum p + p { margin-top: 2px; }
 .jc-held-list li span { color: var(--panel-muted); overflow-wrap: anywhere; }
 .jc-held-list .jc-held-at { flex-basis: 100%; font-size: 12px; }
 @media (max-width: 860px) {
-  .jc-step { padding: 10px; }
+  .jc-wstep { padding: 10px; }
   .jc-held-row { grid-template-columns: 1fr; }
   .jc-held-row .btn { min-height: 44px; }
   .jc-step-form input, .jc-step-form select { font-size: 16px; min-height: 44px; }
   .jc-count { max-width: none; }
-  .jc-step .jc-btns .btn { min-height: 48px; }
+  .jc-wstep .jc-btns .btn { min-height: 48px; }
 }
 
 /* One card's page. */
