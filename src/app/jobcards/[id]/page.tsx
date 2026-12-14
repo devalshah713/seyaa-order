@@ -2,8 +2,8 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { getJobCard, jobCardsForPrint } from "@/lib/memoStore";
 import {
-  formatMoment, formatReceived, jobCardRef, jobCardStatus, priorityLabel, statusLabel,
-  type JobCard, type JobCardEvent,
+  allHeld, deptLabel, destLabel, expectedPcs, formatMoment, formatReceived, jobCardDept, jobCardRef,
+  jobCardStatus, priorityLabel, stepLabel, type JobCard, type JobCardEvent,
 } from "@/lib/jobCardConfig";
 import { currentSession } from "@/lib/currentUser";
 import { canUseModule } from "@/lib/access";
@@ -48,6 +48,14 @@ function said(e: JobCardEvent, card: JobCard): React.ReactNode {
           {card.splitFrom ? cardLink(card.splitFrom.id, card.splitFrom.cardNo) : "another card"}
         </>
       );
+    case "passed":
+      return `QC: all ${e.passed} passed`;
+    case "step":
+      return e.dest
+        ? `${stepLabel(e.step)} done: ${e.counted} sent to ${destLabel(e.dest)}, ${e.held} held. Card closed`
+        : `${stepLabel(e.step)} done: ${e.counted} counted, ${e.held} held`;
+    case "undo":
+      return `${stepLabel(e.step)} undone. Why: ${e.reason}`;
   }
 }
 
@@ -64,6 +72,7 @@ export default async function JobCardPage(props: {
   // request. See currentSession().
   const session = await currentSession();
   const seesOrders = !!session && canUseModule(session, "orders");
+  const isAdmin = session?.role === "admin";
   const { id } = await props.params;
   const { split } = await props.searchParams;
 
@@ -89,6 +98,9 @@ export default async function JobCardPage(props: {
   if (!card) notFound();
   const c = card;
   const status = jobCardStatus(c);
+  const dept = jobCardDept(c);
+  const heldCount = allHeld(c).length;
+  const closing = status === "closed" ? (c.steps || []).find((x) => x.step === 6) : undefined;
 
   // The other boxes of the same parcel, if it was split into more than one.
   // At most three cards. Not having them is said, not hidden.
@@ -113,7 +125,7 @@ export default async function JobCardPage(props: {
       </div>
 
       <p className="jc-state-line">
-        <span className={`jc-state jc-state-${status}`}>{statusLabel(status)}</span>
+        <span className={`jc-state jc-dept-${dept}`}>{deptLabel(dept)}</span>
       </p>
 
       {justSplit && c.splitTo && (
@@ -148,6 +160,16 @@ export default async function JobCardPage(props: {
         </div>
       )}
 
+      {closing && (
+        <div className="jc-done">
+          <p>This card is closed.</p>
+          <p>
+            {closing.counted} sent to {destLabel(closing.dest)} and {heldCount} held
+            makes {closing.counted + heldCount}, the {c.pcs} in the box.
+          </p>
+        </div>
+      )}
+
       <div className="jc-btns jc-top-btns">
         <Link
           href={`/jobcards/print?card=${encodeURIComponent(c.id)}&print=1`}
@@ -174,6 +196,11 @@ export default async function JobCardPage(props: {
             </span>
           )}
         </Row>
+        {heldCount > 0 && (
+          <Row label="In the box now">
+            {expectedPcs(c)} <span className="jc-sub">({heldCount} held)</span>
+          </Row>
+        )}
         <Row label="Client / order">
           {c.orderId && seesOrders ? (
             <Link href={`/orders/${encodeURIComponent(c.orderId)}`}>{ref}</Link>
@@ -201,7 +228,7 @@ export default async function JobCardPage(props: {
         </section>
       )}
 
-      <JobCardWork card={c} />
+      <JobCardWork card={c} isAdmin={isAdmin} />
 
       <section className="ord-facts jc-facts">
         <h2>Who did what</h2>

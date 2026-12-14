@@ -115,6 +115,10 @@ export type JobCard = {
   splitTo?: { id: string; cardNo: string; pcs: number };
   // On the card made for the failed pieces: the box they came out of.
   splitFrom?: { id: string; cardNo: string };
+  // The six departments, in order, each as it was marked done on the card's
+  // page. Absent on a card nobody has marked a step on; read it through
+  // stepsOf(), never directly.
+  steps?: JobStep[];
   // Who did what after the card was made. Making it is enteredBy/createdAt.
   trail?: JobCardEvent[];
 };
@@ -126,17 +130,24 @@ export type JobCard = {
 // split    QC failed some pieces; they moved to a card of their own
 // failed   going back to the manufacturer: the card made for failed pieces,
 //          or a box where every piece failed
+// closed   step 6 done and the pieces reconciled; nothing more happens to it
 //
 // A failed card does not hold its stock numbers. Those pieces come back from
 // the manufacturer later as a new parcel with a new card, and that card must
-// be able to take the same numbers.
-export type JobCardStatus = "missing" | "ready" | "split" | "failed";
+// be able to take the same numbers. A closed card does not hold them either:
+// its pieces have gone to export or into stock.
+//
+// Which department a box is at is not this; it is the steps (below). The two
+// are kept apart because a Worker still running the code before steps existed
+// writes this field and knows nothing of steps.
+export type JobCardStatus = "missing" | "ready" | "split" | "failed" | "closed";
 
 export const JOB_CARD_STATUSES: { value: JobCardStatus; label: string }[] = [
   { value: "missing", label: "Stock numbers missing" },
   { value: "ready", label: "Ready" },
   { value: "split", label: "QC split" },
   { value: "failed", label: "QC failed, back to manufacturer" },
+  { value: "closed", label: "Closed" },
 ];
 
 export function isJobCardStatus(v: unknown): v is JobCardStatus {
@@ -152,16 +163,26 @@ export function jobCardStatus(c: Pick<JobCard, "status" | "stockNos">): JobCardS
   return c.stockNos && c.stockNos.length > 0 ? "ready" : "missing";
 }
 
+type StepView = Pick<JobCard, "status" | "stockNos" | "steps" | "splitFrom">;
+
 // Corrections are allowed until QC has acted on the numbers. After that the
 // numbers are what QC ticked, and changing them would change what was sent
 // back.
-export function stockNosEditable(c: Pick<JobCard, "status" | "stockNos">): boolean {
+export function stockNosEditable(c: StepView): boolean {
   const s = jobCardStatus(c);
-  return s === "missing" || s === "ready";
+  return (s === "missing" || s === "ready") && stepsOf(c).length < 5;
 }
 
-export function canSplit(c: Pick<JobCard, "status" | "stockNos">): boolean {
-  return jobCardStatus(c) === "ready";
+// The stock number box opens once the weight check is done: data entry is the
+// second step, and nobody writes numbers for pieces that have not been
+// weighed.
+export function stockBoxOpen(c: StepView): boolean {
+  return stockNosEditable(c) && stepsOf(c).length >= 1;
+}
+
+// QC is the fifth step: only once the four before it are done.
+export function canSplit(c: StepView): boolean {
+  return jobCardStatus(c) === "ready" && nextStep(c) === 5;
 }
 
 export type QcFailure = { stockNo: string; reason: string };
@@ -171,6 +192,9 @@ export type JobCardEvent = { at: string; by: string } & (
   | { kind: "split"; failed: number; passed: number }
   | { kind: "failed"; failed: number }
   | { kind: "splitFrom"; failed: number }
+  | { kind: "passed"; passed: number }
+  | { kind: "step"; step: number; counted: number; held: number; dest?: JobDest }
+  | { kind: "undo"; step: number; reason: string }
 );
 
 // What the card prints in its "Client / order ref." box, and what the list
@@ -267,10 +291,18 @@ export type SplitRead =
 // The pieces QC ticked as failed, each with its reason, checked against the
 // numbers on the card as it stands. `failed` is what was sent: a list of
 // { stockNo, reason }.
-export function readSplit(failedRaw: unknown, cardNos: string[]): SplitRead {
+//
+// `held` are the card's held pieces: not in the box, so not QC's to tick, and
+// said so rather than "not on this card".
+export function readSplit(
+  failedRaw: unknown,
+  cardNos: string[],
+  held: { stockNo?: string; step: number }[] = []
+): SplitRead {
   const raw = Array.isArray(failedRaw) ? failedRaw : [];
   if (raw.length === 0) return { ok: false, error: "Tick the pieces that failed QC." };
   const onCard = new Map(cardNos.map((n) => [stockKey(n), n]));
+  const heldAt = new Map(held.filter((h) => h.stockNo).map((h) => [stockKey(h.stockNo!), h]));
   const failed: QcFailure[] = [];
   const seen = new Set<string>();
   for (const item of raw) {
@@ -278,6 +310,10 @@ export function readSplit(failedRaw: unknown, cardNos: string[]): SplitRead {
     const asked = typeof o.stockNo === "string" ? o.stockNo.trim() : "";
     const key = stockKey(asked);
     const no = onCard.get(key);
+    const h = heldAt.get(key);
+    if (!no && h) {
+      return { ok: false, error: `${h.stockNo} is held, at ${stepLabel(h.step)}. It is not in the box for QC.` };
+    }
     if (!no) return { ok: false, error: `${asked || "A ticked piece"} is not on this card.` };
     if (seen.has(key)) return { ok: false, error: `${no} is ticked twice.` };
     seen.add(key);
@@ -290,6 +326,370 @@ export function readSplit(failedRaw: unknown, cardNos: string[]): SplitRead {
   }
   const passed = cardNos.filter((n) => !seen.has(stockKey(n)));
   return { ok: true, failed, passed };
+}
+
+// --- The six steps -----------------------------------------------------------
+//
+// The printed card stays the physical record, signed by hand. The same six
+// rows are also marked done on the card's page, in order, and the portal
+// writes who and when itself.
+//
+// At every step the person counts the box. A piece with a problem is taken out
+// and noted as held, with why; the rest of the box moves on. So the pieces a
+// step should find are the box's pieces less every piece held at an earlier
+// step, and what it counts plus what it holds must come to exactly that.
+// QC is the one step that takes pieces off the card instead (see readSplit):
+// after a split the box's pieces are the passed ones plus those held.
+export const JOB_STEPS = [
+  { no: 1, label: "Weight check" },
+  { no: 2, label: "Data entry" },
+  { no: 3, label: "Gold check" },
+  { no: 4, label: "Photo shoot" },
+  { no: 5, label: "QC" },
+  { no: 6, label: "Export or Stock" },
+] as const;
+
+export const STEP_COUNT = 6;
+export const DATA_ENTRY = 2;
+export const QC_STEP = 5;
+export const LAST_STEP = 6;
+
+export function stepLabel(no: number): string {
+  return JOB_STEPS.find((s) => s.no === no)?.label || `Step ${no}`;
+}
+
+export type JobDest = "export" | "stock";
+
+export function isJobDest(v: unknown): v is JobDest {
+  return v === "export" || v === "stock";
+}
+
+export function destLabel(v: string | undefined): string {
+  return v === "export" ? "Export" : v === "stock" ? "Stock" : "";
+}
+
+// A piece taken out of the box. Before data entry there are no stock numbers,
+// so it is described in words (`what`, a tag or design number). From data
+// entry on it is one of the card's stock numbers, kept in `stockNo` as well,
+// and it stays on the card's list of numbers marked as held.
+export type HeldPiece = { what: string; stockNo?: string; reason: string };
+
+export type JobStep = {
+  step: number; // 1 to 6
+  counted: number; // at step 6, the pieces sent
+  held: HeldPiece[]; // held at this step
+  remarks?: string;
+  dest?: JobDest; // step 6 only
+  failed?: number; // step 5 only: the pieces QC sent back
+  by: string;
+  at: string; // ISO
+  // Done before the portal kept steps, so who and when are not known.
+  legacy?: boolean;
+};
+
+// The steps done, in order.
+//
+// A card QC split, or failed whole, before steps were kept on the page has
+// been through QC on paper, so steps 1 to 5 read as done before step tracking
+// and the box carries on at step 6. The same is true of a card a Worker still
+// on the old code splits during a deploy: whatever steps were marked stand,
+// and the rest up to QC are filled in the same way. Nothing is written by
+// reading; the filled-in steps are saved only with the next real step.
+//
+// The card made for failed pieces is not tracked: it goes back.
+export function stepsOf(c: StepView): JobStep[] {
+  const own = Array.isArray(c.steps) ? c.steps : [];
+  const s = jobCardStatus(c);
+  if (c.splitFrom || !(s === "split" || s === "failed") || own.length >= QC_STEP) return own;
+  const filled: JobStep[] = [];
+  for (let no = own.length + 1; no <= QC_STEP; no++) {
+    filled.push({ step: no, counted: 0, held: [], by: "", at: "", legacy: true });
+  }
+  return [...own, ...filled];
+}
+
+// The step to do next, or null when the card goes no further.
+export function nextStep(c: StepView): number | null {
+  const s = jobCardStatus(c);
+  if (s === "failed" || s === "closed" || c.splitFrom) return null;
+  const done = stepsOf(c).length;
+  return done >= STEP_COUNT ? null : done + 1;
+}
+
+export function allHeld(c: StepView): (HeldPiece & { step: number })[] {
+  return stepsOf(c).flatMap((st) => (st.held || []).map((h) => ({ ...h, step: st.step })));
+}
+
+// What a step should find in the box: its pieces less every piece held so far.
+// `pcs` is already less the pieces QC split off.
+export function expectedPcs(c: StepView & Pick<JobCard, "pcs">): number {
+  return c.pcs - allHeld(c).length;
+}
+
+// How many stock numbers the card should carry: one per piece, less the pieces
+// held before data entry, which were described in words and never numbered.
+export function stockCountWanted(c: StepView & Pick<JobCard, "pcs">): number {
+  return c.pcs - allHeld(c).filter((h) => !h.stockNo).length;
+}
+
+// The numbers of the pieces still in the box: the card's numbers less those
+// held. QC ticks from these, and a piece is held from these.
+export function inBoxNos(c: StepView): string[] {
+  const held = new Set(allHeld(c).filter((h) => h.stockNo).map((h) => stockKey(h.stockNo!)));
+  return (c.stockNos || []).filter((n) => !held.has(stockKey(n)));
+}
+
+// --- Where a box is, for the list --------------------------------------------
+//
+// Worked out from two columns the list already reads, status and the number of
+// steps done, so the list never opens a card. A split card is always at step 6
+// whatever the count says: a card split before steps were kept has none.
+export type JobDept = "s1" | "s2" | "s3" | "s4" | "s5" | "s6" | "closed" | "failed";
+
+export const JOB_DEPTS: { value: JobDept; label: string }[] = [
+  ...JOB_STEPS.map((s) => ({ value: `s${s.no}` as JobDept, label: `At ${s.label}` })),
+  { value: "closed", label: "Closed" },
+  { value: "failed", label: "QC failed, back to manufacturer" },
+];
+
+export function isJobDept(v: unknown): v is JobDept {
+  return typeof v === "string" && JOB_DEPTS.some((d) => d.value === v);
+}
+
+export function deptLabel(v: string | undefined): string {
+  return JOB_DEPTS.find((d) => d.value === v)?.label || "";
+}
+
+export function deptOf(status: JobCardStatus, stepsDone: number): JobDept {
+  if (status === "failed") return "failed";
+  if (status === "closed") return "closed";
+  if (status === "split") return "s6";
+  return `s${Math.min(Math.max(stepsDone, 0), STEP_COUNT - 1) + 1}` as JobDept;
+}
+
+export function jobCardDept(c: StepView): JobDept {
+  return deptOf(jobCardStatus(c), stepsOf(c).length);
+}
+
+// Open: still moving through the steps. Closed: finished with here, whether
+// it reconciled at step 6 or went back to the manufacturer.
+export type JobState = "open" | "closed";
+
+export const JOB_STATES: { value: JobState; label: string }[] = [
+  { value: "open", label: "Open" },
+  { value: "closed", label: "Closed or sent back" },
+];
+
+export function isJobState(v: unknown): v is JobState {
+  return v === "open" || v === "closed";
+}
+
+export function isOpenStatus(s: JobCardStatus): boolean {
+  return s !== "closed" && s !== "failed";
+}
+
+// --- Reading a step that was sent ---------------------------------------------
+
+export const MAX_REMARKS = 120;
+export const MAX_HELD_WHAT = 60;
+
+const pcsWord = (n: number) => `${n} ${n === 1 ? "piece" : "pieces"}`;
+
+// A count of pieces: a whole number, nought allowed (every piece may be held).
+function countOf(v: unknown): number | null {
+  const s = typeof v === "number" ? String(v) : typeof v === "string" ? v.trim() : "";
+  if (!/^\d+$/.test(s)) return null;
+  const n = Number(s);
+  return n <= 100000 ? n : null;
+}
+
+export type StepRead =
+  | { ok: true; step: Omit<JobStep, "by" | "at"> }
+  | { ok: false; error: string };
+
+// One step as sent, checked against the card as it stands: the order, the
+// count, the held pieces and, for data entry, the stock numbers. The page asks
+// the same question as the person types, so it and the server cannot
+// disagree. QC is not read here; it has its own screen (readSplit).
+//
+// `body`: { step, counted, held: [{ what | stockNo, reason }], remarks, dest }
+export function readStep(
+  c: StepView & Pick<JobCard, "pcs">,
+  body: Record<string, unknown>
+): StepRead {
+  const status = jobCardStatus(c);
+  if (status === "failed") {
+    return { ok: false, error: "This card failed QC and is going back to the manufacturer. It goes no further." };
+  }
+  if (status === "closed") return { ok: false, error: "This card is closed. Nothing more can be marked on it." };
+  const next = nextStep(c);
+  if (next === null) return { ok: false, error: "This card goes no further." };
+
+  const no = typeof body.step === "number" ? body.step : Number(body.step);
+  if (!Number.isInteger(no) || no < 1 || no > STEP_COUNT) return { ok: false, error: "Choose a step." };
+  if (no < next) return { ok: false, error: `${stepLabel(no)} is already done.` };
+  if (no > next) {
+    return { ok: false, error: `${stepLabel(next)} has to be done first. Steps go in order and none can be skipped.` };
+  }
+  if (no === QC_STEP) {
+    return { ok: false, error: "QC is marked done by recording the QC result." };
+  }
+
+  // Data entry is done when the numbers are on the card and their count is
+  // the box as it now is.
+  if (no === DATA_ENTRY) {
+    const problem = dataEntryProblem(c);
+    if (problem) return { ok: false, error: problem };
+  }
+
+  const counted = countOf(body.counted);
+  if (counted === null) {
+    return {
+      ok: false,
+      error: no === LAST_STEP
+        ? "Enter the pieces sent as a whole number."
+        : "Enter the pieces counted as a whole number.",
+    };
+  }
+
+  const dest = no === LAST_STEP ? body.dest : undefined;
+  if (no === LAST_STEP && !isJobDest(dest)) return { ok: false, error: "Choose Export or Stock." };
+
+  // The held pieces: words before data entry, a stock number from it on.
+  const raw = Array.isArray(body.held) ? body.held : [];
+  if (raw.length > 100) return { ok: false, error: "Too many held pieces." };
+  const free = inBoxNos(c);
+  const onCard = new Map(free.map((n) => [stockKey(n), n]));
+  const heldBefore = new Map(
+    allHeld(c).filter((h) => h.stockNo).map((h) => [stockKey(h.stockNo!), h.step])
+  );
+  const seen = new Set<string>();
+  const held: HeldPiece[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const o = (raw[i] && typeof raw[i] === "object" ? raw[i] : {}) as Record<string, unknown>;
+    const reason = typeof o.reason === "string" ? o.reason.trim() : "";
+    if (no < DATA_ENTRY) {
+      const what = typeof o.what === "string" ? o.what.trim() : "";
+      if (!what) return { ok: false, error: `Held piece ${i + 1}: write its tag or design no.` };
+      if (what.length > MAX_HELD_WHAT) {
+        return { ok: false, error: `Held piece ${i + 1}: the tag or design no. is too long.` };
+      }
+      if (!reason) return { ok: false, error: `Write why ${what} is held.` };
+      if (reason.length > MAX_REASON) {
+        return { ok: false, error: `The reason for ${what} is too long. Keep it under ${MAX_REASON} letters.` };
+      }
+      held.push({ what, reason });
+      continue;
+    }
+    const asked = typeof o.stockNo === "string" ? o.stockNo.trim() : "";
+    if (!asked) return { ok: false, error: `Held piece ${i + 1}: choose its stock number.` };
+    const key = stockKey(asked);
+    const was = heldBefore.get(key);
+    if (was) return { ok: false, error: `${asked} is already held, at ${stepLabel(was)}.` };
+    const n = onCard.get(key);
+    if (!n) return { ok: false, error: `${asked} is not on this card.` };
+    if (seen.has(key)) return { ok: false, error: `${n} is held twice.` };
+    seen.add(key);
+    if (!reason) return { ok: false, error: `Write why ${n} is held.` };
+    if (reason.length > MAX_REASON) {
+      return { ok: false, error: `The reason for ${n} is too long. Keep it under ${MAX_REASON} letters.` };
+    }
+    held.push({ what: n, stockNo: n, reason });
+  }
+
+  const remarks = typeof body.remarks === "string" ? body.remarks.trim() : "";
+  if (remarks.length > MAX_REMARKS) {
+    return { ok: false, error: `The remarks are too long. Keep them under ${MAX_REMARKS} letters.` };
+  }
+
+  const off = countProblem(c, no, counted, held.length);
+  if (off) return { ok: false, error: off };
+
+  return {
+    ok: true,
+    step: {
+      step: no, counted, held,
+      ...(remarks ? { remarks } : {}),
+      ...(no === LAST_STEP ? { dest: dest as JobDest } : {}),
+    },
+  };
+}
+
+// Why data entry cannot be marked done yet, or "": the numbers have to be on
+// the card, one for each piece now in the box.
+export function dataEntryProblem(c: StepView & Pick<JobCard, "pcs">): string {
+  const have = (c.stockNos || []).length;
+  const want = stockCountWanted(c);
+  if (have === 0) return "Save the stock numbers first.";
+  if (have !== want) {
+    return `The box has ${pcsWord(want)} now, but ${have} stock numbers are saved. Correct the stock numbers first.`;
+  }
+  return "";
+}
+
+// The count rule, said plainly with how far out it is. At step 6 it is the
+// card's reconciliation: sent plus every piece held must be the box.
+export function countProblem(
+  c: StepView & Pick<JobCard, "pcs">,
+  no: number,
+  counted: number,
+  heldNow: number
+): string {
+  const want = expectedPcs(c);
+  const got = counted + heldNow;
+  if (got === want) return "";
+  const d = Math.abs(want - got);
+  if (no === LAST_STEP) {
+    const heldAll = allHeld(c).length + heldNow;
+    return got < want
+      ? `The box has ${pcsWord(c.pcs)}. ${counted} sent and ${heldAll} held makes ${counted + heldAll}. ${pcsWord(d)} not accounted for, so the card cannot close.`
+      : `The box has ${pcsWord(c.pcs)}. ${counted} sent and ${heldAll} held makes ${counted + heldAll}. That is ${pcsWord(d)} too many, so the card cannot close.`;
+  }
+  return got < want
+    ? `The box should have ${pcsWord(want)} here. ${counted} counted and ${heldNow} held makes ${got}. That is ${pcsWord(d)} short.`
+    : `The box should have ${pcsWord(want)} here. ${counted} counted and ${heldNow} held makes ${got}. That is ${pcsWord(d)} too many.`;
+}
+
+// --- Undoing a step -----------------------------------------------------------
+//
+// An admin may take back the last step done on an open card, with a reason.
+// Not a step done before step tracking, which nobody here recorded, and not a
+// QC that moved pieces to a card of their own: that card may already be
+// printed and in a box going back.
+export type UndoRead = { ok: true; step: number; reason: string } | { ok: false; error: string };
+
+// Why the last step cannot be undone, or "" when it can.
+export function undoProblem(c: StepView): string {
+  const status = jobCardStatus(c);
+  if (status === "closed") return "This card is closed. A step on a closed card cannot be undone.";
+  if (status === "failed" || c.splitFrom) {
+    return "This card is going back to the manufacturer. Its steps cannot be undone.";
+  }
+  const steps = stepsOf(c);
+  const last = steps[steps.length - 1];
+  if (!last) return "No step has been marked done yet.";
+  if (last.legacy) return `${stepLabel(last.step)} was recorded before step tracking. It cannot be undone here.`;
+  if (last.step === QC_STEP && status === "split") {
+    return "QC moved the failed pieces to a card of their own. That cannot be undone here.";
+  }
+  return "";
+}
+
+export function readUndo(c: StepView, body: Record<string, unknown>): UndoRead {
+  const problem = undoProblem(c);
+  if (problem) return { ok: false, error: problem };
+  const steps = stepsOf(c);
+  const last = steps[steps.length - 1];
+  const asked = typeof body.step === "number" ? body.step : Number(body.step);
+  if (asked !== last.step) {
+    return { ok: false, error: `Only the last step done can be undone. That is ${stepLabel(last.step)}.` };
+  }
+  const reason = typeof body.reason === "string" ? body.reason.trim() : "";
+  if (!reason) return { ok: false, error: "Write why the step is being undone." };
+  if (reason.length > MAX_REMARKS) {
+    return { ok: false, error: `The reason is too long. Keep it under ${MAX_REMARKS} letters.` };
+  }
+  return { ok: true, step: last.step, reason };
 }
 
 // --- The list ----------------------------------------------------------------
@@ -305,6 +705,8 @@ export type JobCardRow = Pick<
   status: JobCardStatus;
   // The card number the failed pieces came out of, or blank.
   splitFrom: string;
+  // Where the box is: the next step, closed, or gone back.
+  dept: JobDept;
 };
 
 export function jobCardRowOf(c: JobCard): JobCardRow {
@@ -326,6 +728,7 @@ export function jobCardRowOf(c: JobCard): JobCardRow {
     ref: jobCardRef(c),
     status: jobCardStatus(c),
     splitFrom: c.splitFrom?.cardNo || "",
+    dept: jobCardDept(c),
   };
 }
 
@@ -333,6 +736,7 @@ export function jobCardRowOf(c: JobCard): JobCardRow {
 // manufacturer and the challan number; the date is the day it was received.
 export type JobCardFilter = {
   q: string; date: string; priority: JobPriority | ""; status?: JobCardStatus | "";
+  dept?: JobDept | ""; state?: JobState | "";
 };
 
 // The list opens on this many and says so. A busy year is a few thousand
@@ -340,14 +744,16 @@ export type JobCardFilter = {
 export const JOB_CARD_LIST_CAP = 300;
 
 export function readJobCardFilter(params: {
-  q?: unknown; date?: unknown; priority?: unknown; status?: unknown;
+  q?: unknown; date?: unknown; priority?: unknown; status?: unknown; dept?: unknown; state?: unknown;
 }): JobCardFilter {
   const q = typeof params.q === "string" ? params.q.trim().slice(0, 80) : "";
   const date =
     typeof params.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(params.date) ? params.date : "";
   const priority = isJobPriority(params.priority) ? params.priority : "";
   const status = isJobCardStatus(params.status) ? params.status : "";
-  return { q, date, priority, status };
+  const dept = isJobDept(params.dept) ? params.dept : "";
+  const state = isJobState(params.state) ? params.state : "";
+  return { q, date, priority, status, dept, state };
 }
 
 // The same narrowing as the database's, for the document path. Case is ignored
@@ -355,10 +761,34 @@ export function readJobCardFilter(params: {
 export function matchesJobCard(r: JobCardRow, f: JobCardFilter): boolean {
   if (f.priority && r.priority !== f.priority) return false;
   if (f.status && r.status !== f.status) return false;
+  if (f.dept && r.dept !== f.dept) return false;
+  if (f.state && isOpenStatus(r.status) !== (f.state === "open")) return false;
   if (f.date && !r.receivedAt.startsWith(f.date)) return false;
   if (!f.q) return true;
   const q = f.q.toLowerCase();
   return [r.cardNo, r.mfg, r.challanNo].some((v) => v.toLowerCase().includes(q));
+}
+
+// The order the list reads in, the same as the database's. Open boxes first,
+// urgent before medium before low, and the one waiting longest first within
+// each, because that is the order every department takes them. Then the
+// cards finished with, newest first.
+const PRIORITY_RANK: Record<string, number> = { urgent: 0, medium: 1, low: 2 };
+
+export function compareJobCardRows(a: JobCardRow, b: JobCardRow): number {
+  const ao = isOpenStatus(a.status), bo = isOpenStatus(b.status);
+  if (ao !== bo) return ao ? -1 : 1;
+  const cmp = (x: string, y: string) => (x < y ? -1 : x > y ? 1 : 0);
+  if (ao) {
+    const pr = (PRIORITY_RANK[a.priority] ?? 3) - (PRIORITY_RANK[b.priority] ?? 3);
+    if (pr) return pr;
+    const rc = cmp(a.receivedAt, b.receivedAt) || cmp(a.createdAt, b.createdAt);
+    if (rc) return rc;
+  } else {
+    const nc = cmp(b.createdAt, a.createdAt);
+    if (nc) return nc;
+  }
+  return cmp(a.parcelId, b.parcelId) || a.boxNo - b.boxNo;
 }
 
 // --- India time --------------------------------------------------------------

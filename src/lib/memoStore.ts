@@ -65,6 +65,7 @@ import {
   sqlJobCardClashes,
   sqlSaveJobCardStock,
   sqlSplitJobCard,
+  sqlUpdateJobCardIf,
   sqlJobCardsForPrint,
   sqlListJobCardRows,
   sqlListJobCards,
@@ -137,9 +138,10 @@ import {
   type CadAction, type CadPatch, type CadRequest, type CadRow, type NewCadRequest,
 } from "./cadConfig";
 import {
-  JOB_CARD_LIST_CAP, jobCardCounterKey, jobCardIdFor, jobCardNoFor, jobCardRowOf, matchesJobCard,
+  JOB_CARD_LIST_CAP, QC_STEP, LAST_STEP, compareJobCardRows, expectedPcs, jobCardCounterKey,
+  jobCardIdFor, jobCardNoFor, jobCardRowOf, matchesJobCard, stepLabel, stepsOf,
   orderWhatOf, canSplit, heldElsewhere, jobCardStatus, stockNosEditable,
-  type QcFailure,
+  type JobStep, type QcFailure,
   type JobCard, type JobCardFilter, type JobCardRow, type OrderRef, type ParcelInput,
 } from "./jobCardConfig";
 
@@ -1526,13 +1528,7 @@ export async function listJobCardRows(f: JobCardFilter): Promise<JobCardRow[]> {
   return (await readDB()).jobCards
     .map(jobCardRowOf)
     .filter((r) => matchesJobCard(r, f))
-    .sort((a, b) =>
-      a.createdAt !== b.createdAt
-        ? (a.createdAt < b.createdAt ? 1 : -1)
-        : a.parcelId !== b.parcelId
-          ? (a.parcelId < b.parcelId ? -1 : 1)
-          : a.boxNo - b.boxNo
-    )
+    .sort(compareJobCardRows)
     .slice(0, JOB_CARD_LIST_CAP + 1);
 }
 
@@ -1661,7 +1657,8 @@ function clashesIn(cards: JobCard[], keys: string[], exceptId: string) {
   const wanted = new Set(keys);
   const out: { key: string; cardNo: string }[] = [];
   for (const c of cards) {
-    if (c.id === exceptId || jobCardStatus(c) === "failed") continue;
+    const st = jobCardStatus(c);
+    if (c.id === exceptId || st === "failed" || st === "closed") continue;
     for (const n of c.stockNos || []) {
       const k = stockKey(n);
       if (wanted.has(k)) out.push({ key: k, cardNo: c.cardNo });
@@ -1679,6 +1676,7 @@ export const CARD_CHANGED =
 export const CARD_LOCKED =
   "This card has been through QC, so its stock numbers can no longer be changed.";
 export const QC_DONE = "QC has already been recorded on this card. Nothing was changed.";
+export const QC_NOT_YET = "QC comes after Photo shoot. Mark the steps before it done first.";
 const CARD_GONE = "This job card was not found.";
 
 // Why a change was refused, read off the card as it now stands.
@@ -1691,7 +1689,9 @@ function refusal(
 ): CardChange<never> {
   if (!cur) return { ok: false, code: 404, error: CARD_GONE };
   if (wanted === "editable" && !stockNosEditable(cur)) return { ok: false, code: 409, error: CARD_LOCKED };
-  if (wanted === "ready" && !canSplit(cur)) return { ok: false, code: 409, error: QC_DONE };
+  if (wanted === "ready" && !canSplit(cur)) {
+    return { ok: false, code: 409, error: stepsOf(cur).length < QC_STEP - 1 ? QC_NOT_YET : QC_DONE };
+  }
   if ((cur.rev || 0) !== rev) return { ok: false, code: 409, error: CARD_CHANGED };
   if (clashes.length) {
     return {
@@ -1754,16 +1754,25 @@ export async function qcJobCard(
   read: JobCard,
   failed: QcFailure[],
   passed: string[],
-  by: string
+  by: string,
+  remarks = ""
 ): Promise<CardChange<{ card: JobCard; child?: JobCard }>> {
   const rev = read.rev || 0;
   const now = new Date().toISOString();
+  // QC is step 5: what it looked at is the box as it stood, and what failed
+  // leaves the box.
+  const qcStep: JobStep = {
+    step: QC_STEP, counted: expectedPcs(read), held: [], failed: failed.length,
+    ...(remarks ? { remarks } : {}), by, at: now,
+  };
+  const steps = [...stepsOf(read), qcStep];
 
   if (passed.length === 0) {
     const next: JobCard = {
       ...read,
       status: "failed",
       qcFailed: failed,
+      steps,
       rev: rev + 1,
       updatedAt: now,
       trail: [...(read.trail || []), { kind: "failed", at: now, by, failed: failed.length }],
@@ -1812,13 +1821,17 @@ export async function qcJobCard(
     rev: 1,
     trail: [{ kind: "splitFrom", at: now, by, failed: failed.length }],
   });
+  // The box keeps its passed pieces and any held at an earlier step: a held
+  // piece was taken out of the box, not off the card.
+  const failedKeys = new Set(failed.map((f) => stockKey(f.stockNo)));
   const parent = (to: { id: string; cardNo: string }): JobCard => ({
     ...read,
-    pcs: passed.length,
+    pcs: read.pcs - failed.length,
     receivedPcs: read.pcs,
-    stockNos: passed,
+    stockNos: (read.stockNos || []).filter((n) => !failedKeys.has(stockKey(n))),
     status: "split",
     splitTo: { ...to, pcs: failed.length },
+    steps,
     rev: rev + 1,
     updatedAt: now,
     trail: [...(read.trail || []), { kind: "split", at: now, by, failed: failed.length, passed: passed.length }],
@@ -1847,6 +1860,120 @@ export async function qcJobCard(
   db.jobCards.push(made);
   await writeDB(db);
   return { ok: true, value: { card: kept, child: made } };
+}
+
+// QC with nothing failed: step 5 done, the box goes on whole. Only from
+// "ready", at the change count read, like a split.
+export async function qcPassJobCard(
+  read: JobCard,
+  by: string,
+  remarks = ""
+): Promise<CardChange<JobCard>> {
+  const rev = read.rev || 0;
+  const now = new Date().toISOString();
+  const counted = expectedPcs(read);
+  const next: JobCard = {
+    ...read,
+    steps: [
+      ...stepsOf(read),
+      { step: QC_STEP, counted, held: [], failed: 0, ...(remarks ? { remarks } : {}), by, at: now },
+    ],
+    rev: rev + 1,
+    updatedAt: now,
+    trail: [...(read.trail || []), { kind: "passed", at: now, by, passed: counted }],
+  };
+  return changeJobCard(read, next, ["ready"], QC_STEP);
+}
+
+// A step marked done. `step` is already read against the card as read
+// (readStep in jobCardConfig.ts). Step 6 closes the card: readStep has
+// already found that what was sent and what was held make up the box.
+//
+// A card split before steps were kept gets its earlier steps written as done
+// before step tracking (stepsOf), so the record says what the page showed.
+export async function markJobCardStep(
+  read: JobCard,
+  step: Omit<JobStep, "by" | "at">,
+  by: string
+): Promise<CardChange<JobCard>> {
+  const rev = read.rev || 0;
+  const now = new Date().toISOString();
+  const done: JobStep = { ...step, by, at: now };
+  const next: JobCard = {
+    ...read,
+    steps: [...stepsOf(read), done],
+    ...(step.step === LAST_STEP ? { status: "closed" as const } : {}),
+    rev: rev + 1,
+    updatedAt: now,
+    trail: [
+      ...(read.trail || []),
+      {
+        kind: "step", at: now, by, step: step.step, counted: step.counted, held: step.held.length,
+        ...(step.dest ? { dest: step.dest } : {}),
+      },
+    ],
+  };
+  return changeJobCard(read, next, ["missing", "ready", "split"], step.step);
+}
+
+// The last step taken back, by an admin, with why. Only on an open card, so
+// the state stays what it was; what the step held goes back with it.
+export async function undoJobCardStep(
+  read: JobCard,
+  stepNo: number,
+  reason: string,
+  by: string
+): Promise<CardChange<JobCard>> {
+  const rev = read.rev || 0;
+  const now = new Date().toISOString();
+  const steps = stepsOf(read);
+  const next: JobCard = {
+    ...read,
+    steps: steps.slice(0, -1),
+    rev: rev + 1,
+    updatedAt: now,
+    trail: [...(read.trail || []), { kind: "undo", at: now, by, step: stepNo, reason }],
+  };
+  return changeJobCard(read, next, ["missing", "ready", "split"]);
+}
+
+// One card written whole, only if it is still in one of `statuses` at the
+// change count it was read at. Against D1 that is the statement's WHERE;
+// against the document, a fresh read just before the write.
+//
+// Refused, the card as it now stands says why: gone, or the same step already
+// marked done by somebody else (named, with when), or changed some other way.
+async function changeJobCard(
+  read: JobCard,
+  next: JobCard,
+  statuses: string[],
+  marking?: number
+): Promise<CardChange<JobCard>> {
+  const rev = read.rev || 0;
+  const why = (cur: JobCard | null): CardChange<never> => {
+    if (!cur) return { ok: false, code: 404, error: CARD_GONE };
+    const already = marking ? stepsOf(cur).find((s) => s.step === marking) : undefined;
+    if (already && !already.legacy) {
+      return {
+        ok: false, code: 409,
+        error: `${stepLabel(marking!)} has just been marked done by ${already.by}. Nothing was saved. Open the card again.`,
+      };
+    }
+    return { ok: false, code: 409, error: CARD_CHANGED };
+  };
+
+  if (await useSql()) {
+    if (await sqlUpdateJobCardIf(next, rev, statuses)) return { ok: true, value: next };
+    return why(await sqlGetJobCard(read.id));
+  }
+
+  const db = await readDB();
+  const i = db.jobCards.findIndex((c) => c.id === read.id);
+  const cur = i >= 0 ? db.jobCards[i] : null;
+  if (!cur || !statuses.includes(jobCardStatus(cur)) || (cur.rev || 0) !== rev) return why(cur);
+  db.jobCards[i] = next;
+  await writeDB(db);
+  return { ok: true, value: next };
 }
 
 export async function listEvents(): Promise<StockEvent[]> {

@@ -2904,6 +2904,80 @@ table.ch-table tbody tr { cursor: default; }
 .jc-state-split { color: #8A5B06; }
 .jc-state-failed { color: #B23A3A; background: color-mix(in srgb, #B23A3A 10%, transparent); }
 
+/* Where a box is: its next department, closed, or gone back. */
+.jc-dept-s1, .jc-dept-s2, .jc-dept-s3, .jc-dept-s4, .jc-dept-s5, .jc-dept-s6 { color: #2F5E8C; }
+.jc-dept-closed { color: #3C8A52; }
+.jc-dept-failed { color: #B23A3A; background: color-mix(in srgb, #B23A3A 10%, transparent); }
+
+/* The six steps on the card's page, the same rows as the printed grid. */
+.jc-steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.jc-step {
+  border: 1px solid var(--panel-line); border-radius: 9px; padding: 10px 12px;
+  background: var(--field-bg); min-width: 0;
+}
+.jc-step-head { display: flex; align-items: center; gap: 10px; }
+.jc-step-head b { flex: 1; min-width: 0; }
+.jc-step-no {
+  flex: none; width: 26px; height: 26px; border-radius: 50%; display: inline-flex;
+  align-items: center; justify-content: center; font-weight: 700; font-size: 13px;
+  border: 1px solid currentColor;
+}
+.jc-step-state { font-size: 12.5px; font-weight: 700; color: var(--panel-muted); }
+.jc-step-done { border-left: 3px solid #3C8A52; }
+.jc-step-done .jc-step-state { color: #3C8A52; }
+.jc-step-next { border: 1px solid #2F5E8C; border-left: 3px solid #2F5E8C; background: var(--panel); }
+.jc-step-next .jc-step-state { color: #2F5E8C; }
+.jc-step-later { opacity: .55; }
+.jc-step-wait { margin: 6px 0 0; font-size: 13px; color: var(--panel-muted); }
+.jc-step-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+  gap: 6px 14px; margin: 8px 0 0;
+}
+.jc-step-grid div { min-width: 0; }
+.jc-step-grid dt { font-size: 11.5px; color: var(--panel-muted); text-transform: uppercase; letter-spacing: .4px; }
+.jc-step-grid dd { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+.jc-step-grid .jc-step-wide { grid-column: 1 / -1; }
+.jc-step-form { margin-top: 10px; display: flex; flex-direction: column; gap: 10px; }
+.jc-step-form .field { margin: 0; }
+.jc-step-form .jc-btns { margin-top: 0; }
+.jc-step-stock { margin-top: 10px; padding-bottom: 10px; border-bottom: 1px dashed var(--panel-line); }
+.jc-count { max-width: 160px; }
+.jc-held-rows { display: flex; flex-direction: column; gap: 8px; }
+.jc-held-rows .jc-wide { margin-bottom: 0; }
+.jc-held-row {
+  display: grid; grid-template-columns: 1fr 1.4fr auto; gap: 8px; align-items: center;
+  border: 1px solid var(--field-line); border-radius: 9px; padding: 8px 10px;
+}
+.jc-held-row > * { min-width: 0; margin: 0; }
+.jc-held-title { grid-column: 1 / -1; margin: 0; font-size: 12.5px; font-weight: 700; color: var(--panel-muted); }
+.jc-dest { border: 0; padding: 0; margin: 0; min-width: 0; }
+.jc-dest legend { font-size: 13px; font-weight: 600; margin-bottom: 6px; padding: 0; }
+.jc-dest-pick { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.jc-dest-pick label {
+  display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 0 12px;
+  border: 1px solid var(--field-line); border-radius: 9px; font-weight: 600; cursor: pointer;
+}
+.jc-dest-pick label.on { border-color: #2F5E8C; background: color-mix(in srgb, #2F5E8C 10%, transparent); }
+.jc-dest-pick input { width: 20px; height: 20px; margin: 0; flex: none; }
+div.jc-sum p { margin: 0; }
+div.jc-sum p + p { margin-top: 2px; }
+.jc-held-list { list-style: none; margin: 0 0 6px; padding: 0; }
+.jc-held-list li {
+  display: flex; flex-wrap: wrap; gap: 4px 10px; padding: 7px 0;
+  border-bottom: 1px solid var(--panel-line);
+}
+.jc-held-list li:last-child { border-bottom: 0; }
+.jc-held-list li span { color: var(--panel-muted); overflow-wrap: anywhere; }
+.jc-held-list .jc-held-at { flex-basis: 100%; font-size: 12px; }
+@media (max-width: 860px) {
+  .jc-step { padding: 10px; }
+  .jc-held-row { grid-template-columns: 1fr; }
+  .jc-held-row .btn { min-height: 44px; }
+  .jc-step-form input, .jc-step-form select { font-size: 16px; min-height: 44px; }
+  .jc-count { max-width: none; }
+  .jc-step .jc-btns .btn { min-height: 48px; }
+}
+
 /* One card's page. */
 .jc-one { max-width: 760px; }
 .jc-state-line { margin: -10px 0 14px; }

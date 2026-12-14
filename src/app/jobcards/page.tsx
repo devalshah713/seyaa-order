@@ -1,8 +1,8 @@
 import Link from "next/link";
 import { listJobCardRows } from "@/lib/memoStore";
 import {
-  JOB_CARD_LIST_CAP, JOB_CARD_STATUSES, JOB_PRIORITIES, formatReceived, priorityLabel,
-  readJobCardFilter, statusLabel, type JobCardRow,
+  JOB_CARD_LIST_CAP, JOB_DEPTS, JOB_PRIORITIES, JOB_STATES, deptLabel, formatReceived,
+  priorityLabel, readJobCardFilter, type JobCardRow,
 } from "@/lib/jobCardConfig";
 import { currentSession } from "@/lib/currentUser";
 import { canUseModule } from "@/lib/access";
@@ -10,14 +10,18 @@ import { canUseModule } from "@/lib/access";
 export const metadata = { title: "Job Cards — Seyaa Solitaire" };
 export const dynamic = "force-dynamic";
 
-// The job card book, newest first.
+// The job card book. Open boxes first, in the order a department takes them:
+// urgent, then medium, then low, the longest waiting first. Then the cards
+// finished with, newest first.
 //
 // Narrowed by the database rather than in the browser: a busy year is a few
 // thousand cards, and the page is handed only the ones it shows, each as the
 // list's own columns. The search is a plain form, so it works the same on a
 // phone with a weak signal as on the office PC.
 export default async function JobCardsPage(props: {
-  searchParams: Promise<{ q?: string; date?: string; priority?: string; status?: string }>;
+  searchParams: Promise<{
+    q?: string; date?: string; priority?: string; status?: string; dept?: string; state?: string;
+  }>;
 }) {
   // Read first and unconditionally, so this page is always rendered per
   // request. See currentSession().
@@ -26,7 +30,9 @@ export default async function JobCardsPage(props: {
   // everyone else reads its number.
   const seesOrders = !!session && canUseModule(session, "orders");
   const filter = readJobCardFilter(await props.searchParams);
-  const narrowed = !!(filter.q || filter.date || filter.priority || filter.status);
+  const narrowed = !!(
+    filter.q || filter.date || filter.priority || filter.status || filter.dept || filter.state
+  );
 
   // A store that cannot be read says so; it is never shown as an empty book.
   let rows: JobCardRow[] = [];
@@ -64,15 +70,26 @@ export default async function JobCardsPage(props: {
             ))}
           </select>
         </label>
-        <label className="field" htmlFor="jc-status">
-          <span>Status</span>
-          <select id="jc-status" name="status" defaultValue={filter.status}>
+        <label className="field" htmlFor="jc-dept">
+          <span>Department</span>
+          <select id="jc-dept" name="dept" defaultValue={filter.dept}>
             <option value="">All</option>
-            {JOB_CARD_STATUSES.map((s) => (
+            {JOB_DEPTS.map((d) => (
+              <option key={d.value} value={d.value}>{d.label}</option>
+            ))}
+          </select>
+        </label>
+        <label className="field" htmlFor="jc-state">
+          <span>Open or closed</span>
+          <select id="jc-state" name="state" defaultValue={filter.state}>
+            <option value="">All</option>
+            {JOB_STATES.map((s) => (
               <option key={s.value} value={s.value}>{s.label}</option>
             ))}
           </select>
         </label>
+        {/* Kept so a link made before departments still narrows the same way. */}
+        {filter.status && <input type="hidden" name="status" value={filter.status} />}
         <div className="jc-filter-btns">
           <button type="submit" className="btn btn-primary">Search</button>
           {narrowed && <Link href="/jobcards" className="btn">Show all</Link>}
@@ -91,13 +108,13 @@ export default async function JobCardsPage(props: {
         <>
           <p className="hint">
             {more
-              ? `Showing the newest ${JOB_CARD_LIST_CAP}. Search to find an older card.`
-              : `${rows.length} ${rows.length === 1 ? "card" : "cards"}, newest first.`}
+              ? `Showing the first ${JOB_CARD_LIST_CAP}. Search or filter to find another card.`
+              : `${rows.length} ${rows.length === 1 ? "card" : "cards"}. Open cards first: urgent, then medium, then low, the oldest first.`}
           </p>
           <table className="history orders-table jc-table">
             <thead>
               <tr>
-                <th>Job card</th><th>Status</th><th>Parcel</th><th>Received</th>
+                <th>Job card</th><th>Where it is</th><th>Parcel</th><th>Received</th>
                 <th>Priority</th><th>Pieces</th><th>Client / order</th><th></th>
               </tr>
             </thead>
@@ -110,8 +127,8 @@ export default async function JobCardsPage(props: {
                       {r.splitFrom ? `QC split from ${r.splitFrom}` : `Box ${r.boxNo} of ${r.boxCount}`}
                     </div>
                   </td>
-                  <td data-label="Status">
-                    <span className={`jc-state jc-state-${r.status}`}>{statusLabel(r.status)}</span>
+                  <td data-label="Where it is">
+                    <span className={`jc-state jc-dept-${r.dept}`}>{deptLabel(r.dept)}</span>
                   </td>
                   <td>
                     <strong>{r.mfg}</strong>

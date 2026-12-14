@@ -67,8 +67,8 @@ import type { Memo, MemoItem, GoldItem, Order } from "./memoStore";
 import type { Quotation } from "./quotationConfig";
 import { isCadStatus, type CadRequest, type CadRow } from "./cadConfig";
 import {
-  JOB_CARD_LIST_CAP, isJobCardStatus, isJobPriority,
-  type JobCard, type JobCardFilter, type JobCardRow, type OrderRef,
+  JOB_CARD_LIST_CAP, deptOf, isJobCardStatus, isJobPriority,
+  type JobCard, type JobCardFilter, type JobCardRow, type JobDept, type OrderRef,
 } from "./jobCardConfig";
 
 // Where the memo book's counters live, said once and handed to the shared
@@ -697,9 +697,10 @@ async function withJobCardTable<T>(work: () => Promise<T>): Promise<T> {
 }
 
 const JOB_CARD_ROW_COLUMNS = `id, card_no, parcel_id, mfg, challan_no, received_at, parcel_pcs,
-       box_no, box_count, priority, pcs, ref, order_id, entered_by, created_at, status, split_from`;
+       box_no, box_count, priority, pcs, ref, order_id, entered_by, created_at, status, split_from, step`;
 
 function toJobCardRow(row: Record<string, unknown>): JobCardRow {
+  const status = isJobCardStatus(row.status) ? row.status : "missing";
   return {
     id: str(row.id),
     cardNo: str(row.card_no),
@@ -716,14 +717,33 @@ function toJobCardRow(row: Record<string, unknown>): JobCardRow {
     orderId: str(row.order_id),
     enteredBy: str(row.entered_by),
     createdAt: str(row.created_at),
-    status: isJobCardStatus(row.status) ? row.status : "missing",
+    status,
     splitFrom: str(row.split_from),
+    dept: deptOf(status, numOf(row.step)),
   };
 }
+
+// deptOf() in jobCardConfig.ts, as a WHERE, so the department filter is the
+// database's. Status alone decides the last three; a card still moving is at
+// the step after the ones done, and a split card is at step 6 whatever its
+// count says (it may have been split before steps were kept).
+const MOVING = "status IN ('missing', 'ready')";
+function deptWhere(d: JobDept): string {
+  if (d === "failed") return "status = 'failed'";
+  if (d === "closed") return "status = 'closed'";
+  if (d === "s6") return `(status = 'split' OR (${MOVING} AND step >= 5))`;
+  return `(${MOVING} AND step = ${Number(d.slice(1)) - 1})`;
+}
+
+const IS_OPEN = "status NOT IN ('closed', 'failed')";
 
 // The list's own columns and never `doc`, narrowed by the database. One more
 // than the cap is asked for, so the page can say there are more without
 // counting the book.
+//
+// Open boxes first, urgent then medium then low, the longest waiting first;
+// then the cards finished with, newest first. compareJobCardRows() in
+// jobCardConfig.ts is the same order for the document path.
 export async function sqlListJobCardRows(f: JobCardFilter): Promise<JobCardRow[]> {
   const where: string[] = [];
   const params: unknown[] = [];
@@ -735,6 +755,9 @@ export async function sqlListJobCardRows(f: JobCardFilter): Promise<JobCardRow[]
     where.push("status = ?");
     params.push(f.status);
   }
+  if (f.dept) where.push(deptWhere(f.dept));
+  if (f.state === "open") where.push(IS_OPEN);
+  if (f.state === "closed") where.push(`NOT (${IS_OPEN})`);
   if (f.date) {
     where.push("received_at LIKE ?");
     params.push(`${f.date}%`);
@@ -752,7 +775,12 @@ export async function sqlListJobCardRows(f: JobCardFilter): Promise<JobCardRow[]
       `SELECT ${JOB_CARD_ROW_COLUMNS}
 FROM ${JOB_CARD_TABLE}
 ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
-ORDER BY created_at DESC, parcel_id, box_no
+ORDER BY CASE WHEN ${IS_OPEN} THEN 0 ELSE 1 END,
+  CASE WHEN ${IS_OPEN} THEN CASE priority WHEN 'urgent' THEN 0 WHEN 'medium' THEN 1 WHEN 'low' THEN 2 ELSE 3 END ELSE 0 END,
+  CASE WHEN ${IS_OPEN} THEN received_at ELSE '' END,
+  CASE WHEN ${IS_OPEN} THEN created_at ELSE '' END,
+  CASE WHEN ${IS_OPEN} THEN '' ELSE created_at END DESC,
+  parcel_id, box_no
 LIMIT ?`,
       params
     )
@@ -814,10 +842,11 @@ export async function sqlGetJobCard(id: string): Promise<JobCard | null> {
 // database looks through every card's stock_keys itself, so no card is read
 // and the Worker only handles the clashes, if any. A failed card is left out
 // on purpose: its pieces have gone back to the manufacturer and will come back
-// on a card of their own.
+// on a card of their own. So is a closed one: its pieces have gone to export
+// or into stock, and a piece that comes in again comes on a new card.
 const OPEN_CARD_CLASH = `SELECT c.card_no AS card_no, k.value AS stock_key
 FROM ${JOB_CARD_TABLE} c, json_each(c.stock_keys) k
-WHERE c.id <> ? AND c.status <> 'failed' AND k.value IN (SELECT value FROM json_each(?))`;
+WHERE c.id <> ? AND c.status NOT IN ('failed', 'closed') AND k.value IN (SELECT value FROM json_each(?))`;
 
 export async function sqlJobCardClashes(
   keys: string[],
@@ -881,7 +910,24 @@ AND NOT EXISTS (${OPEN_CARD_CLASH})`,
 // Every piece failed: the card itself goes back. Only from "ready", and only
 // as the person saw it.
 export async function sqlFailJobCard(card: JobCard, rev: number): Promise<boolean> {
-  const call = updateJobCardCall(card, `status = 'ready' AND ${AT_REV}`, [rev]);
+  return sqlUpdateJobCardIf(card, rev, ["ready"]);
+}
+
+// A card written whole, if it is still in one of these states at the change
+// count it was read at. Marking a step, QC with every piece passed, and an
+// undo all go through here. Two people marking the same step at the same
+// moment both read the same count; the first write moves it on, so the
+// second finds it changed and writes nothing. False when refused.
+export async function sqlUpdateJobCardIf(
+  card: JobCard,
+  rev: number,
+  statuses: string[]
+): Promise<boolean> {
+  const call = updateJobCardCall(
+    card,
+    `status IN (${statuses.map(() => "?").join(", ")}) AND ${AT_REV}`,
+    [...statuses, rev]
+  );
   const { rows } = await withJobCardTable(() => sqlRun(call.query, call.params));
   return rows.length > 0;
 }

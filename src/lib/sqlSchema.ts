@@ -27,7 +27,7 @@ import type { Party, StockEvent } from "./memoFormat";
 import type { Memo, Order } from "./memoStore";
 import type { Quotation } from "./quotationConfig";
 import type { CadRequest } from "./cadConfig";
-import { jobCardRef, jobCardStatus, type JobCard } from "./jobCardConfig";
+import { jobCardRef, jobCardStatus, stepsOf, type JobCard } from "./jobCardConfig";
 import { stockKey } from "./memoFormat";
 import type { JangadRow } from "./jangadConfig";
 import type { PdSheet } from "./pdStore";
@@ -253,16 +253,20 @@ export const JOB_CARD_COLUMNS: SqlColumn<JobCard>[] = [
   { name: "entered_by", type: "TEXT", path: "$.enteredBy", get: (c) => text(c.enteredBy), blank: "" },
   { name: "created_at", type: "TEXT", path: "$.createdAt", get: (c) => text(c.createdAt), blank: "" },
   { name: "updated_at", type: "TEXT", path: "$.updatedAt", get: (c) => text(c.updatedAt), blank: "" },
-  // The three below came after the table was live. See jobCardAddedColumns().
+  // The four below came after the table was live. See jobCardAddedColumns().
   //
-  // status       the list's status filter and tag.
+  // status       where the card stands (jobCardStatus), for the list.
   // stock_keys   the card's stock numbers as stockKey() reads them, a JSON
   //              array, so "is this piece on another open card" is one query
   //              the database answers with json_each() and no card is read.
   // split_from   the card number failed pieces came out of, for the list.
+  // step         how many of the six steps are done. With status it says
+  //              which department a box is at (deptOf in jobCardConfig.ts),
+  //              so the list never opens a card.
   { name: "status", type: "TEXT", get: (c) => jobCardStatus(c), blank: "missing" },
   { name: "stock_keys", type: "TEXT", get: (c) => json((c.stockNos || []).map(stockKey)), blank: "[]" },
   { name: "split_from", type: "TEXT", get: (c) => text(c.splitFrom?.cardNo), blank: "" },
+  { name: "step", type: "INTEGER", get: (c) => stepsOf(c).length, blank: 0 },
 ];
 
 // The live table was made before the three columns above existed, and
@@ -276,9 +280,14 @@ export const JOB_CARD_COLUMNS: SqlColumn<JobCard>[] = [
 // still running the old code writes cards without naming these columns, and
 // the database fills them in correctly.
 //
+// `step` came later again, when steps were first kept. A card already in the
+// table has none marked, which is nought. A card QC split before then is
+// still at nought here and reads as at step 6 all the same, because deptOf()
+// puts every split card there whatever this says.
+//
 // Written out from JOB_CARD_COLUMNS rather than by hand, so the name, type and
 // default of each can never disagree with the column a new table is made with.
-const JOB_CARD_ADDED = ["status", "stock_keys", "split_from"];
+const JOB_CARD_ADDED = ["status", "stock_keys", "split_from", "step"];
 
 export function jobCardAddedColumns(): string[] {
   return JOB_CARD_ADDED.map((name) => {

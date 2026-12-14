@@ -27,6 +27,8 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     date: sp.get("date") ?? undefined,
     priority: sp.get("priority") ?? undefined,
     status: sp.get("status") ?? undefined,
+    dept: sp.get("dept") ?? undefined,
+    state: sp.get("state") ?? undefined,
   });
   try {
     // The list's own columns, never the cards whole.
