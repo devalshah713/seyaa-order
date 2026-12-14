@@ -63,6 +63,7 @@ import {
   sqlFailJobCard,
   sqlGetJobCard,
   sqlJobCardClashes,
+  sqlJobCardsForStockNos,
   sqlSaveJobCardStock,
   sqlSplitJobCard,
   sqlUpdateJobCardIf,
@@ -1651,6 +1652,24 @@ export async function jobCardClashes(
 ): Promise<{ key: string; cardNo: string }[]> {
   if (await useSql()) return sqlJobCardClashes(keys, exceptId);
   return clashesIn((await readDB()).jobCards, keys, exceptId);
+}
+
+// Which of these stock numbers are on any card, whatever its state. See
+// sqlJobCardsForStockNos.
+export async function jobCardsForStockNos(
+  keys: string[]
+): Promise<{ key: string; cardNo: string }[]> {
+  if (keys.length === 0) return [];
+  if (await useSql()) return sqlJobCardsForStockNos(keys);
+  const wanted = new Set(keys);
+  const out: { key: string; cardNo: string }[] = [];
+  for (const c of (await readDB()).jobCards) {
+    for (const n of c.stockNos || []) {
+      const k = stockKey(n);
+      if (wanted.has(k)) out.push({ key: k, cardNo: c.cardNo });
+    }
+  }
+  return out;
 }
 
 function clashesIn(cards: JobCard[], keys: string[], exceptId: string) {

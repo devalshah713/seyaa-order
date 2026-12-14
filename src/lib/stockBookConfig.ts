@@ -52,8 +52,21 @@ export type StockEntry = {
   memoNos?: string[];
   mfgName?: string;
 
+  // Set on an entry that came in from the office's stock workbook, so the
+  // import can be undone. `at` is also the entry's createdAt and updatedAt on
+  // the way in, so an entry nobody has touched since still reads updatedAt = at.
+  imported?: StockImportMark;
+
   createdAt: string;
   updatedAt: string;
+};
+
+export type StockImportMark = {
+  id: string;
+  at: string;
+  by: string;
+  file: string;
+  row: number;
 };
 
 export type NewStockEntry = Omit<StockEntry, "id" | "createdAt" | "updatedAt">;

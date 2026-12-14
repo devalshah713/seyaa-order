@@ -394,3 +394,107 @@ export async function sqlStockIds(): Promise<Set<string>> {
 export async function insertStockEntries(entries: StockEntry[]): Promise<void> {
   await insertRows(STOCK_TABLE, STOCK_COLUMNS, entries);
 }
+
+// --- Taking in the office's stock workbook -------------------------------------
+//
+// An import arrives a hundred pieces at a time. Each batch is one question and
+// one write, never a read of the book: the book is thousands of entries and a
+// Worker request gets ten milliseconds of processor time.
+
+// Which of these stock numbers the book already holds, as the book spells
+// them. One statement for the whole list: the keys go in as one JSON value, so
+// D1's hundred-value limit on a statement does not split it.
+export async function sqlStockNosIn(keys: string[]): Promise<string[]> {
+  if (keys.length === 0) return [];
+  const rows = await sqlAll<{ stock_no: string }>(
+    `SELECT stock_no FROM ${STOCK_TABLE}
+WHERE ${stockKeyColumn("stock_no")} IN (SELECT value FROM json_each(?))`,
+    [JSON.stringify(keys)]
+  );
+  return rows.map((r) => str(r.stock_no));
+}
+
+// The batch's entries into the book, leaving out any whose stock number the
+// book already holds. The check and the write are one statement, so a number
+// saved by somebody else a moment ago is still left alone, and the batch goes
+// in whole or not at all. Hands back the numbers it added.
+//
+// No counter is touched: an imported entry keeps the sheet's own stock number
+// and carries an id of its own (SBI-...), so S0001-style numbering carries on
+// from where it stood.
+export async function sqlImportStockEntries(entries: StockEntry[]): Promise<string[]> {
+  if (entries.length === 0) return [];
+  const names = columnNames(STOCK_COLUMNS);
+  const picks = STOCK_COLUMNS.map((column) => {
+    const blank = typeof column.blank === "string" ? `'${column.blank}'` : String(column.blank);
+    return `COALESCE(json_extract(r.value, '${column.path}'), ${blank})`;
+  });
+  picks.push("r.value");
+  const rows = await sqlAll<{ stock_no: string }>(
+    `INSERT INTO ${STOCK_TABLE} (${names.join(", ")})
+SELECT ${picks.join(", ")} FROM json_each(?) AS r
+WHERE ${stockKeyColumn("json_extract(r.value, '$.stockNo')")} NOT IN (
+  SELECT ${stockKeyColumn("stock_no")} FROM ${STOCK_TABLE}
+)
+RETURNING stock_no`,
+    [JSON.stringify(entries)]
+  );
+  return rows.map((r) => str(r.stock_no));
+}
+
+export type ImportSummary = { id: string; at: string; by: string; file: string; count: number };
+
+// Every import that still has entries in the book, newest first. Read out of
+// the stored records because nothing else asks for these fields.
+export async function sqlListImports(): Promise<ImportSummary[]> {
+  const rows = await sqlAll<Record<string, unknown>>(
+    `SELECT json_extract(doc, '$.imported.id') AS id,
+  MIN(json_extract(doc, '$.imported.at')) AS at,
+  MIN(json_extract(doc, '$.imported.by')) AS by_who,
+  MIN(json_extract(doc, '$.imported.file')) AS file,
+  COUNT(*) AS n
+FROM ${STOCK_TABLE}
+WHERE json_extract(doc, '$.imported.id') IS NOT NULL
+GROUP BY 1 ORDER BY at DESC`
+  );
+  return rows.map((r) => ({
+    id: str(r.id), at: str(r.at), by: str(r.by_who), file: str(r.file), count: Number(r.n) || 0,
+  }));
+}
+
+export type ImportedEntry = { id: string; stockNo: string; unchanged: boolean };
+
+// One page of an import's entries, by id, after `after`.
+export async function sqlImportedEntries(
+  importId: string,
+  after: string,
+  limit: number
+): Promise<ImportedEntry[]> {
+  const rows = await sqlAll<Record<string, unknown>>(
+    `SELECT id, stock_no,
+  json_extract(doc, '$.updatedAt') = json_extract(doc, '$.imported.at') AS unchanged
+FROM ${STOCK_TABLE}
+WHERE json_extract(doc, '$.imported.id') = ? AND id > ?
+ORDER BY id LIMIT ?`,
+    [importId, after, limit]
+  );
+  return rows.map((r) => ({
+    id: str(r.id), stockNo: str(r.stock_no), unchanged: Number(r.unchanged) === 1,
+  }));
+}
+
+// These entries out, but only while they are still exactly as imported: an
+// edit made after they were looked at keeps the entry. Hands back the ids
+// removed.
+export async function sqlDeleteUnchangedImported(importId: string, ids: string[]): Promise<string[]> {
+  if (ids.length === 0) return [];
+  const rows = await sqlAll<{ id: string }>(
+    `DELETE FROM ${STOCK_TABLE}
+WHERE id IN (SELECT value FROM json_each(?))
+  AND json_extract(doc, '$.imported.id') = ?
+  AND json_extract(doc, '$.updatedAt') = json_extract(doc, '$.imported.at')
+RETURNING id`,
+    [JSON.stringify(ids), importId]
+  );
+  return rows.map((r) => str(r.id));
+}

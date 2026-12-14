@@ -42,7 +42,7 @@ import "server-only";
 import { isDbConfigured, readDoc, writeDoc } from "./db";
 import {
   BLANK_LINE, hasContent, searchStock, stockRowOf, suggestCode,
-  type NewStockEntry, type StockEntry, type StockLine, type StockRow,
+  type NewStockEntry, type StockEntry, type StockImportMark, type StockLine, type StockRow,
 } from "./stockBookConfig";
 import { hasSql } from "./sql";
 import { stockBookIsInSql } from "./sqlSchema";
@@ -58,7 +58,16 @@ import {
   sqlStockCounter,
   sqlStockLocations,
   sqlStockPage,
+  sqlStockNosIn,
+  sqlImportStockEntries,
+  sqlListImports,
+  sqlImportedEntries,
+  sqlDeleteUnchangedImported,
+  type ImportSummary,
 } from "./stockBookSql";
+import { importedEntryId, type ImportPiece } from "./stockImport";
+import { jobCardsForStockNos, memosForStockNos } from "./memoStore";
+import { qcRowsForStockNos } from "./qcStore";
 import { loadPrices } from "./priceStore";
 import { getJangadRows, jangadStockLines } from "./jangadStore";
 import {
@@ -593,4 +602,194 @@ async function stampJangadStockCode(
   await updateJangadRows(
     wanted.map((r) => ({ id: r.id, row: { ...r, stockCode: stockNo } }))
   );
+}
+
+// --- Taking in the office's stock workbook -------------------------------------
+//
+// The page reads the workbook in the browser and sends it here a hundred pieces
+// at a time. Both stores are written the same way: a stock number the book
+// already holds is skipped and left exactly as it is, and the book's own
+// running number (S0001...) is neither used nor moved, because an imported
+// piece keeps the sheet's number and gets an id of its own (SBI-...).
+//
+// "Not there" is an answer here as everywhere. Every function below throws
+// when the book cannot be read, and never reads that as an empty book: an
+// import that thought the book was empty would add every piece a second time.
+
+export type { ImportSummary };
+
+// Which of these stock numbers the book already holds, as the book spells them.
+export async function stockNosInBook(stockNos: string[]): Promise<string[]> {
+  const keys = [...new Set(stockNos.map(stockKey).filter(Boolean))];
+  if (keys.length === 0) return [];
+  if (await useSql()) return sqlStockNosIn(keys);
+  const wanted = new Set(keys);
+  return (await readBookForImport()).entries
+    .filter((e) => wanted.has(stockKey(e.stockNo)))
+    .map((e) => e.stockNo);
+}
+
+// The R2 document, read for an import. readDB() would fill in an empty book
+// for a document that could not be parsed; here that has to be refused.
+async function readBookForImport(): Promise<StockBookDB> {
+  if (!isDbConfigured()) throw new Error("Storage is not set up, so the Stock Book cannot be read.");
+  const db = await readDB();
+  if (!Array.isArray(db.entries)) throw new Error("The Stock Book could not be read.");
+  return db;
+}
+
+export type ImportBatchResult = { added: string[]; skipped: string[] };
+
+// One batch of checked pieces into the book. Whole or not at all: on D1 one
+// statement, on R2 one write of the document.
+export async function importStockBatch(
+  pieces: ImportPiece[],
+  mark: Omit<StockImportMark, "row">
+): Promise<ImportBatchResult> {
+  const entries: StockEntry[] = pieces.map((p) => ({
+    stockNo: p.stockNo,
+    date: p.date,
+    design: p.design,
+    designNo: p.designNo,
+    category: p.category,
+    subCategory: p.subCategory,
+    subSubCategory: p.subSubCategory,
+    location: p.location,
+    goldDetails: p.goldDetails,
+    inchSize: p.inchSize,
+    grossWt: p.grossWt,
+    netWt: p.netWt,
+    partyName: p.partyName,
+    // The workbook has no polki column. Every piece is priced at the plain
+    // labour rate until somebody ticks it on the entry.
+    polkiLabour: false,
+    lines: p.lines.length ? p.lines : [{ ...BLANK_LINE }],
+    comments: p.comments,
+    imported: { ...mark, row: p.row },
+    id: importedEntryId(mark.id, p.row),
+    createdAt: mark.at,
+    updatedAt: mark.at,
+  }));
+
+  if (await useSql()) {
+    const added = await sqlImportStockEntries(entries);
+    const got = new Set(added.map(stockKey));
+    return { added, skipped: entries.filter((e) => !got.has(stockKey(e.stockNo))).map((e) => e.stockNo) };
+  }
+
+  const db = await readBookForImport();
+  const have = new Set(db.entries.map((e) => stockKey(e.stockNo)));
+  const ids = new Set(db.entries.map((e) => e.id));
+  const added: string[] = [];
+  const skipped: string[] = [];
+  for (const e of entries) {
+    if (have.has(stockKey(e.stockNo))) {
+      skipped.push(e.stockNo);
+      continue;
+    }
+    if (ids.has(e.id)) throw new Error(`Entry ${e.id} is already in the Stock Book. Nothing in this batch was saved.`);
+    db.entries.push(e);
+    have.add(stockKey(e.stockNo));
+    added.push(e.stockNo);
+  }
+  // The counter (db.seq) is written back exactly as it was read.
+  if (added.length) await writeDB(db);
+  return { added, skipped };
+}
+
+export async function listStockImports(): Promise<ImportSummary[]> {
+  if (await useSql()) return sqlListImports();
+  const db = await readBookForImport();
+  const by = new Map<string, ImportSummary>();
+  for (const e of db.entries) {
+    const m = e.imported;
+    if (!m?.id) continue;
+    const s = by.get(m.id) || { id: m.id, at: m.at, by: m.by, file: m.file, count: 0 };
+    s.count++;
+    by.set(m.id, s);
+  }
+  return [...by.values()].sort((a, b) => (a.at < b.at ? 1 : -1));
+}
+
+export type UndoKept = { stockNo: string; why: string };
+export type UndoBatchResult = { removed: string[]; kept: UndoKept[]; next: string | null };
+
+// One step of undoing an import: up to `limit` of its entries after `after`
+// (an entry id), looked at and removed where they may be. An entry stays when
+// it has been changed since the import, or when its stock number is on a job
+// card, a memo or a QC record. `next` is where the following step starts, or
+// null when the import has been gone through.
+export async function undoImportBatch(
+  importId: string,
+  after: string,
+  limit: number
+): Promise<UndoBatchResult> {
+  const sql = await useSql();
+  let page: { id: string; stockNo: string; unchanged: boolean }[];
+  if (sql) {
+    page = await sqlImportedEntries(importId, after, limit + 1);
+  } else {
+    const doc = await readBookForImport();
+    page = doc.entries
+      .filter((e) => e.imported?.id === importId && e.id > after)
+      .sort((a, b) => (a.id < b.id ? -1 : 1))
+      .slice(0, limit + 1)
+      .map((e) => ({ id: e.id, stockNo: e.stockNo, unchanged: e.updatedAt === e.imported?.at }));
+  }
+  const more = page.length > limit;
+  page = page.slice(0, limit);
+  const next = more ? page[page.length - 1].id : null;
+  if (page.length === 0) return { removed: [], kept: [], next: null };
+
+  // Where each number is used. Any module that cannot be read stops the undo
+  // rather than reading as "used nowhere".
+  const keys = [...new Set(page.map((e) => stockKey(e.stockNo)))];
+  const [cards, memos, qc] = await Promise.all([
+    jobCardsForStockNos(keys),
+    memosForStockNos(keys),
+    qcRowsForStockNos(keys),
+  ]);
+  const usedOn = new Map<string, string>();
+  for (const c of cards) if (!usedOn.has(c.key)) usedOn.set(c.key, `on job card ${c.cardNo}`);
+  for (const [key, found] of memos) {
+    if (found.length && !usedOn.has(key)) usedOn.set(key, `on memo ${found[0].memoNo}`);
+  }
+  for (const r of qc) {
+    const k = stockKey(r.stockNo);
+    if (!usedOn.has(k)) usedOn.set(k, `on QC record ${r.qcNo}`);
+  }
+
+  const kept: UndoKept[] = [];
+  const go: string[] = [];
+  for (const e of page) {
+    const used = usedOn.get(stockKey(e.stockNo));
+    if (!e.unchanged) kept.push({ stockNo: e.stockNo, why: "changed since the import" });
+    else if (used) kept.push({ stockNo: e.stockNo, why: used });
+    else go.push(e.id);
+  }
+
+  let removedIds: string[];
+  if (sql) {
+    removedIds = await sqlDeleteUnchangedImported(importId, go);
+  } else {
+    // Read again just before the write, so an edit made while the other
+    // modules were asked is not thrown away.
+    const fresh = await readBookForImport();
+    const wanted = new Set(go);
+    const out = fresh.entries.filter(
+      (e) => wanted.has(e.id) && e.imported?.id === importId && e.updatedAt === e.imported?.at
+    );
+    const gone = new Set(out.map((e) => e.id));
+    if (gone.size) {
+      fresh.entries = fresh.entries.filter((e) => !gone.has(e.id));
+      await writeDB(fresh);
+    }
+    removedIds = [...gone];
+  }
+  const byId = new Map(page.map((e) => [e.id, e.stockNo]));
+  const removedSet = new Set(removedIds);
+  for (const id of go) {
+    if (!removedSet.has(id)) kept.push({ stockNo: byId.get(id) || id, why: "changed while the undo was running" });
+  }
+  return { removed: removedIds.map((id) => byId.get(id) || id), kept, next };
 }

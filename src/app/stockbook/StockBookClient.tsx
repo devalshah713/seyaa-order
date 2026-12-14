@@ -39,6 +39,7 @@ export default function StockBookClient({
   initialFrom,
   initialTo,
   initialLocation,
+  isAdmin = false,
 }: {
   rows: StockRow[];
   prices: PriceList;
@@ -51,6 +52,7 @@ export default function StockBookClient({
   initialFrom: string;
   initialTo: string;
   initialLocation: string;
+  isAdmin?: boolean;
 }) {
   const router = useRouter();
   const [rows, setRows] = useState<StockRow[]>(saved);
@@ -152,6 +154,7 @@ export default function StockBookClient({
         />
         <Link href="/stockbook/prices" className="btn">Price list</Link>
         <a href="/api/stockbook/export" className="btn">Export to Excel</a>
+        {isAdmin && <Link href="/stockbook/import" className="btn">Import from Excel</Link>}
         <Link href="/stockbook/new" className="btn btn-primary">+ Take into Stock</Link>
       </div>
 

@@ -5,6 +5,7 @@ import { loadPrices } from "@/lib/priceStore";
 import { SEED_PRICES } from "@/lib/priceSeed";
 import type { PriceList } from "@/lib/priceList";
 import StockBookClient from "./StockBookClient";
+import { requireAdmin } from "@/lib/currentUser";
 
 export const metadata = { title: "Stock Book — Seyaa Solitaire" };
 export const dynamic = "force-dynamic";
@@ -18,6 +19,8 @@ export default async function StockBookPage(props: {
   searchParams: Promise<{ q?: string; from?: string; to?: string; location?: string }>;
 }) {
   const searchParams = await props.searchParams;
+  // Read first and always: it is what keeps this page rendered per request.
+  const isAdmin = !!(await requireAdmin());
   if (!isStockBookConfigured()) {
     return (
       <div className="wrap">
@@ -69,6 +72,7 @@ export default async function StockBookPage(props: {
           initialFrom={filters.from}
           initialTo={filters.to}
           initialLocation={filters.location}
+          isAdmin={isAdmin}
         />
       )}
     </div>

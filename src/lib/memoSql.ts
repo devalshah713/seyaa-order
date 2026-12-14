@@ -862,6 +862,24 @@ export async function sqlJobCardClashes(
   return rows.map((r) => ({ key: str(r.stock_key), cardNo: str(r.card_no) }));
 }
 
+// Which of these stock numbers are on any card at all, open, failed or closed.
+// For undoing a Stock Book import: a piece a card names has been used, so the
+// import's entry for it stays.
+export async function sqlJobCardsForStockNos(
+  keys: string[]
+): Promise<{ key: string; cardNo: string }[]> {
+  if (keys.length === 0) return [];
+  const rows = await withJobCardTable(() =>
+    sqlAll<{ card_no: string; stock_key: string }>(
+      `SELECT c.card_no AS card_no, k.value AS stock_key
+FROM ${JOB_CARD_TABLE} c, json_each(c.stock_keys) k
+WHERE k.value IN (SELECT value FROM json_each(?))`,
+      [JSON.stringify(keys)]
+    )
+  );
+  return rows.map((r) => ({ key: str(r.stock_key), cardNo: str(r.card_no) }));
+}
+
 // Every column of a card set from the record, as an UPDATE of that one row
 // rather than a replace, so the WHERE can say what must still be true of the
 // row for the change to go in.
