@@ -26,6 +26,7 @@
 import "server-only";
 import { isMissingTable, sqlAll, sqlFirst, sqlRun } from "./sql";
 import {
+  contains,
   insertRows,
   keyChunks,
   numberTemplate,
@@ -37,6 +38,7 @@ import {
   sqlTableIds,
   stockKeyColumn,
   takeNextNumber,
+  takeNextNumbers,
 } from "./sqlRecords";
 import {
   CAD_COLUMNS,
@@ -45,6 +47,8 @@ import {
   EVENT_COLUMNS,
   EVENT_TABLE,
   FLAG_TABLE,
+  JOB_CARD_COLUMNS,
+  JOB_CARD_TABLE,
   MEMO_COLUMNS,
   MEMO_TABLE,
   ORDER_COLUMNS,
@@ -59,6 +63,10 @@ import type { Party, StockEvent } from "./memoFormat";
 import type { Memo, MemoItem, GoldItem, Order } from "./memoStore";
 import type { Quotation } from "./quotationConfig";
 import { isCadStatus, type CadRequest, type CadRow } from "./cadConfig";
+import {
+  JOB_CARD_LIST_CAP, isJobPriority,
+  type JobCard, type JobCardFilter, type JobCardRow, type OrderRef,
+} from "./jobCardConfig";
 
 // Where the memo book's counters live, said once and handed to the shared
 // numbering. The memo tables keep their own counter table, so a restore of
@@ -645,6 +653,157 @@ export async function sqlDeleteCadRequest(id: string): Promise<boolean> {
     sqlRun(`DELETE FROM ${CAD_TABLE} WHERE id = ?`, [id])
   );
   return changes > 0;
+}
+
+// --- Inward job cards --------------------------------------------------------
+//
+// The same statements a CAD request has, against the job card book's own table
+// and its own counter key ("J:26-27"), except that a save writes one to three
+// cards at once under consecutive numbers. See takeNextNumbers().
+//
+// The table is younger than every database that is already live, so it mends
+// itself exactly as the CAD table does, with its own flag for the same reason.
+let jobCardSchemaMended = false;
+
+async function withJobCardTable<T>(work: () => Promise<T>): Promise<T> {
+  try {
+    return await work();
+  } catch (err) {
+    if (jobCardSchemaMended || !isMissingTable(err)) throw err;
+    await applyMemoSchema();
+    jobCardSchemaMended = true;
+    return work();
+  }
+}
+
+const JOB_CARD_ROW_COLUMNS = `id, card_no, parcel_id, mfg, challan_no, received_at, parcel_pcs,
+       box_no, box_count, priority, pcs, ref, order_id, entered_by, created_at`;
+
+function toJobCardRow(row: Record<string, unknown>): JobCardRow {
+  return {
+    id: str(row.id),
+    cardNo: str(row.card_no),
+    parcelId: str(row.parcel_id),
+    mfg: str(row.mfg),
+    challanNo: str(row.challan_no),
+    receivedAt: str(row.received_at),
+    parcelPcs: numOf(row.parcel_pcs),
+    boxNo: numOf(row.box_no),
+    boxCount: numOf(row.box_count),
+    priority: isJobPriority(row.priority) ? row.priority : "medium",
+    pcs: numOf(row.pcs),
+    ref: str(row.ref),
+    orderId: str(row.order_id),
+    enteredBy: str(row.entered_by),
+    createdAt: str(row.created_at),
+  };
+}
+
+// The list's own columns and never `doc`, narrowed by the database. One more
+// than the cap is asked for, so the page can say there are more without
+// counting the book.
+export async function sqlListJobCardRows(f: JobCardFilter): Promise<JobCardRow[]> {
+  const where: string[] = [];
+  const params: unknown[] = [];
+  if (f.priority) {
+    where.push("priority = ?");
+    params.push(f.priority);
+  }
+  if (f.date) {
+    where.push("received_at LIKE ?");
+    params.push(`${f.date}%`);
+  }
+  if (f.q) {
+    const like = contains(f.q);
+    where.push(
+      "(card_no LIKE ? ESCAPE '\\' OR mfg LIKE ? ESCAPE '\\' OR challan_no LIKE ? ESCAPE '\\')"
+    );
+    params.push(like, like, like);
+  }
+  params.push(JOB_CARD_LIST_CAP + 1);
+  const rows = await withJobCardTable(() =>
+    sqlAll<Record<string, unknown>>(
+      `SELECT ${JOB_CARD_ROW_COLUMNS}
+FROM ${JOB_CARD_TABLE}
+${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+ORDER BY created_at DESC, parcel_id, box_no
+LIMIT ?`,
+      params
+    )
+  );
+  return rows.map(toJobCardRow);
+}
+
+// The cards to print: one card, or every box of one parcel in box order.
+export async function sqlJobCardsForPrint(
+  by: { id: string } | { parcelId: string }
+): Promise<JobCard[]> {
+  const rows = await withJobCardTable(() =>
+    "id" in by
+      ? sqlAll<{ doc: string }>(`SELECT doc FROM ${JOB_CARD_TABLE} WHERE id = ?`, [by.id])
+      : sqlAll<{ doc: string }>(
+          `SELECT doc FROM ${JOB_CARD_TABLE} WHERE parcel_id = ? ORDER BY box_no`,
+          [by.parcelId]
+        )
+  );
+  return rows.map(parseDoc<JobCard>);
+}
+
+// Every card whole, for the backup and nothing else.
+export async function sqlListJobCards(): Promise<JobCard[]> {
+  const rows = await withJobCardTable(() =>
+    sqlAll<{ doc: string }>(`SELECT doc FROM ${JOB_CARD_TABLE} ORDER BY created_at DESC, box_no`)
+  );
+  return rows.map(parseDoc<JobCard>);
+}
+
+// A parcel's cards, each under the next number in the book, all in the one
+// transaction that writes them. See takeNextNumbers().
+export async function sqlCreateJobCards(
+  cards: JobCard[],
+  counterKey: string,
+  templates: { id: string; no: string }
+): Promise<JobCard[]> {
+  return withJobCardTable(() => takeNextNumbers(
+    JOB_CARD_TABLE, JOB_CARD_COLUMNS, cards, MEMO_COUNTERS(counterKey), templates,
+    {
+      id: { column: "id", path: "$.id" },
+      no: { column: "card_no", path: "$.cardNo" },
+      seq: { column: "seq", path: "$.seq" },
+    }
+  ));
+}
+
+// --- Orders, for the job card picker -----------------------------------------
+//
+// The three things an order is picked by, taken out of each stored order by
+// the database. The orders themselves never leave it.
+export async function sqlOrderRefs(): Promise<OrderRef[]> {
+  const rows = await sqlAll<Record<string, unknown>>(
+    `SELECT id, order_no,
+       json_extract(doc, '$.customer') AS customer,
+       json_extract(doc, '$.productName') AS product
+FROM ${ORDER_TABLE} ORDER BY created_at DESC`
+  );
+  return rows.map((row) => ({
+    id: str(row.id),
+    orderNo: str(row.order_no),
+    customer: str(row.customer),
+    productName: str(row.product),
+  }));
+}
+
+export async function sqlOrderRef(id: string): Promise<OrderRef | null> {
+  const row = await sqlFirst<Record<string, unknown>>(
+    `SELECT id, order_no,
+       json_extract(doc, '$.customer') AS customer,
+       json_extract(doc, '$.productName') AS product
+FROM ${ORDER_TABLE} WHERE id = ?`,
+    [id]
+  );
+  return row
+    ? { id: str(row.id), orderNo: str(row.order_no), customer: str(row.customer), productName: str(row.product) }
+    : null;
 }
 
 // --- Counters and flags ------------------------------------------------------

@@ -101,6 +101,11 @@ export default function TopBar({ user }: Props) {
           {can("qc") && (
             <Link href="/qc" className={on("/qc") ? "active" : ""}>QC</Link>
           )}
+          {/* Every signed-in account makes and prints job cards, so this is
+              not behind a module like the links above. */}
+          <Link href="/jobcards" className={on("/jobcards") || path === "/jobcards/new" ? "active" : ""}>
+            Job Cards
+          </Link>
           {user.role === "admin" && (
             <>
               <Link href="/admin/parties" className={path === "/admin/parties" ? "active" : ""}>Lists</Link>

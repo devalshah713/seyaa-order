@@ -27,6 +27,7 @@ import type { Party, StockEvent } from "./memoFormat";
 import type { Memo, Order } from "./memoStore";
 import type { Quotation } from "./quotationConfig";
 import type { CadRequest } from "./cadConfig";
+import { jobCardRef, type JobCard } from "./jobCardConfig";
 import type { JangadRow } from "./jangadConfig";
 import type { PdSheet } from "./pdStore";
 import type { Demand } from "./demandStore";
@@ -216,6 +217,43 @@ export const CAD_COLUMNS: SqlColumn<CadRequest>[] = [
   { name: "updated_at", type: "TEXT", path: "$.updatedAt", get: (r) => text(r.updatedAt), blank: "" },
 ];
 
+// --- Inward job cards --------------------------------------------------------
+//
+// One card per box of a parcel from a manufacturer. Born after the memo book
+// moved, like CAD requests, so it lives beside them in the memo tables and
+// mends its own table the same way (see withJobCardTable in memoSql.ts).
+//
+// Every column the list shows or narrows by is a real column, so the list
+// reads these and never `doc`. The card's parcel details ride on every card
+// (see jobCardConfig.ts for why), and parcel_id is a column because printing a
+// whole parcel again asks for exactly the cards that share it.
+//
+// `ref` is the printed client or order reference, worked out from the order
+// picked or the name typed. It has no single path in the record, so it is
+// worked out by the save; nothing copies job cards out of R2 in bulk, because
+// the book was born after the move and has nothing there to copy.
+export const JOB_CARD_COLUMNS: SqlColumn<JobCard>[] = [
+  { name: "id", type: "TEXT", path: "$.id", get: (c) => c.id, blank: "", primaryKey: true },
+  { name: "card_no", type: "TEXT", path: "$.cardNo", get: (c) => text(c.cardNo), blank: "" },
+  { name: "fy", type: "TEXT", path: "$.fy", get: (c) => text(c.fy), blank: "" },
+  { name: "seq", type: "INTEGER", path: "$.seq", get: (c) => num(c.seq), blank: 0 },
+  { name: "parcel_id", type: "TEXT", path: "$.parcelId", get: (c) => text(c.parcelId), blank: "" },
+  { name: "mfg", type: "TEXT", path: "$.mfg", get: (c) => text(c.mfg), blank: "" },
+  { name: "challan_no", type: "TEXT", path: "$.challanNo", get: (c) => text(c.challanNo), blank: "" },
+  // "yyyy-mm-ddThh:mm" in India time, so the date filter is a prefix match.
+  { name: "received_at", type: "TEXT", path: "$.receivedAt", get: (c) => text(c.receivedAt), blank: "" },
+  { name: "parcel_pcs", type: "INTEGER", path: "$.parcelPcs", get: (c) => num(c.parcelPcs), blank: 0 },
+  { name: "box_no", type: "INTEGER", path: "$.boxNo", get: (c) => num(c.boxNo), blank: 0 },
+  { name: "box_count", type: "INTEGER", path: "$.boxCount", get: (c) => num(c.boxCount), blank: 0 },
+  { name: "priority", type: "TEXT", path: "$.priority", get: (c) => text(c.priority), blank: "" },
+  { name: "pcs", type: "INTEGER", path: "$.pcs", get: (c) => num(c.pcs), blank: 0 },
+  { name: "ref", type: "TEXT", get: (c) => jobCardRef(c), blank: "" },
+  { name: "order_id", type: "TEXT", path: "$.orderId", get: (c) => text(c.orderId), blank: "" },
+  { name: "entered_by", type: "TEXT", path: "$.enteredBy", get: (c) => text(c.enteredBy), blank: "" },
+  { name: "created_at", type: "TEXT", path: "$.createdAt", get: (c) => text(c.createdAt), blank: "" },
+  { name: "updated_at", type: "TEXT", path: "$.updatedAt", get: (c) => text(c.updatedAt), blank: "" },
+];
+
 // --- Parties -----------------------------------------------------------------
 //
 // The controlled lists: memo parties, manufacturers, categories and the rest.
@@ -328,6 +366,7 @@ export const EVENT_TABLE = "memo_events";
 export const ORDER_TABLE = "memo_orders";
 export const QUOTATION_TABLE = "memo_quotations";
 export const CAD_TABLE = "memo_cad_requests";
+export const JOB_CARD_TABLE = "memo_job_cards";
 export const PARTY_TABLE = "memo_parties";
 export const COUNTER_TABLE = "memo_counters";
 export const FLAG_TABLE = "memo_flags";
@@ -353,6 +392,8 @@ export const MEMO_SCHEMA: string[] = [
   // Added after quotations, for the same reason and in the same way: there is
   // nothing in R2 to copy, and the count below brings it in on the next run.
   createTable(CAD_TABLE, CAD_COLUMNS),
+  // Added after CAD requests, for the same reason and in the same way.
+  createTable(JOB_CARD_TABLE, JOB_CARD_COLUMNS),
   createTable(PARTY_TABLE, PARTY_COLUMNS),
 
   // The running numbers, one row per book: "26-27" for jewellery memos,
@@ -396,6 +437,10 @@ export const MEMO_SCHEMA: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_quotations_created_at ON ${QUOTATION_TABLE} (created_at DESC)`,
   // The CAD request list, the same way.
   `CREATE INDEX IF NOT EXISTS idx_cad_created_at ON ${CAD_TABLE} (created_at DESC)`,
+  // The job card list, the same way, and one parcel's cards for printing them
+  // again together.
+  `CREATE INDEX IF NOT EXISTS idx_job_cards_created_at ON ${JOB_CARD_TABLE} (created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_job_cards_parcel ON ${JOB_CARD_TABLE} (parcel_id)`,
   // One controlled list at a time, alphabetically, which is how every dropdown
   // in the portal asks for it.
   `CREATE INDEX IF NOT EXISTS idx_parties_kind_name ON ${PARTY_TABLE} (kind, name)`,
@@ -404,12 +449,12 @@ export const MEMO_SCHEMA: string[] = [
 // Everything the statements above create, by name, so whether they have all
 // been run can be asked in one query instead of fourteen.
 const MEMO_OBJECTS = [
-  MEMO_TABLE, EVENT_TABLE, ORDER_TABLE, QUOTATION_TABLE, CAD_TABLE, PARTY_TABLE,
-  COUNTER_TABLE, FLAG_TABLE,
+  MEMO_TABLE, EVENT_TABLE, ORDER_TABLE, QUOTATION_TABLE, CAD_TABLE, JOB_CARD_TABLE,
+  PARTY_TABLE, COUNTER_TABLE, FLAG_TABLE,
   "idx_memos_created_at", "idx_memos_memo_date", "idx_memos_kind_purpose",
   "idx_memos_to_party", "idx_events_memo_id", "idx_events_stock_no",
   "idx_orders_created_at", "idx_quotations_created_at", "idx_cad_created_at",
-  "idx_parties_kind_name",
+  "idx_job_cards_created_at", "idx_job_cards_parcel", "idx_parties_kind_name",
 ];
 
 // Create what is missing. Safe to run as often as anyone presses the button.

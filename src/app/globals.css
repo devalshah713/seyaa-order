@@ -2811,6 +2811,169 @@ table.ch-table tbody tr { cursor: default; }
 }
 
 /* ============================================================================
+   Inward job cards
+   ----------------------------------------------------------------------------
+   The parcel form and the list are phone-first, like the order screens: the
+   parcel is opened at a bench, and whoever opens it may only have a phone.
+   The card itself is the opposite. It is a fixed object that has to come off
+   the printer at 8.75 x 5.75 inches, so every size on it is in inches or
+   points and nothing on it follows the screen.
+   ========================================================================== */
+.jc-form .jc-box {
+  border: 1px solid var(--panel-line); border-radius: 10px;
+  background: var(--panel); padding: 12px 14px 2px; margin-bottom: 14px;
+}
+.jc-form .jc-box > legend { padding: 0 6px; margin-bottom: 4px; }
+.jc-pri-pick { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.jc-pri-pick label {
+  display: flex; align-items: center; justify-content: center; gap: 8px;
+  min-height: 44px; padding: 0 8px; border-radius: 9px; cursor: pointer;
+  border: 1px solid var(--field-line); background: var(--field-bg);
+  color: var(--panel-ink); font-size: 15px;
+}
+.jc-pri-pick label.on {
+  border-color: var(--gold); color: var(--gold); font-weight: 700;
+  background: color-mix(in srgb, var(--gold) 10%, transparent);
+}
+/* Radios are caught by the width every other box wants. */
+.jc-pri-pick input { width: auto; margin: 0; flex: none; }
+.jc-hits {
+  display: flex; flex-direction: column; margin-top: 6px; overflow: hidden;
+  border: 1px solid var(--field-line); border-radius: 9px;
+}
+.jc-hits button {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+  min-height: 44px; padding: 8px 12px; text-align: left; cursor: pointer;
+  border: 0; border-top: 1px solid var(--panel-line);
+  background: var(--field-bg); color: var(--panel-ink); font: inherit;
+}
+.jc-hits button:first-child { border-top: 0; }
+.jc-hits span, .jc-picked span {
+  font-size: 12.5px; color: var(--panel-muted); overflow-wrap: anywhere;
+}
+.jc-picked {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 8px 12px; border-radius: 9px;
+  border: 1px solid var(--gold-line); background: var(--field-bg);
+}
+.jc-picked > div { display: flex; flex-direction: column; min-width: 0; }
+.jc-picked .btn { flex: none; min-height: 44px; }
+.jc-wide { width: 100%; min-height: 44px; margin-bottom: 14px; }
+.jc-form .jc-box .jc-wide { margin-bottom: 12px; }
+.jc-form .group-hint { margin: 6px 0 0; }
+.jc-sum {
+  margin: 0; padding: 10px 12px; border-radius: 8px; font-size: 14px; font-weight: 600;
+  background: color-mix(in srgb, #3C8A52 12%, transparent); color: #3C8A52;
+}
+.jc-sum.off { background: color-mix(in srgb, #B23A3A 12%, transparent); color: #B23A3A; }
+
+.jc-filters {
+  display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap;
+  background: var(--panel); border: 1px solid var(--panel-line);
+  border-radius: 10px; padding: 12px 14px; margin-bottom: 14px;
+}
+.jc-filters .field { margin: 0; flex: 1 1 180px; min-width: 0; }
+.jc-filters .field input, .jc-filters .field select { width: 100%; }
+.jc-filter-btns { display: flex; gap: 8px; }
+.jc-pri-tag { font-weight: 700; font-size: 12.5px; }
+.jc-pri-tag.jc-pri-urgent { color: #B23A3A; }
+.jc-pri-tag.jc-pri-medium { color: #8A5B06; }
+.jc-pri-tag.jc-pri-low { color: var(--panel-muted); }
+.jc-table td.row-actions { white-space: nowrap; }
+.jc-table td.row-actions .btn + .btn { margin-left: 6px; }
+@media (max-width: 860px) {
+  .jc-filters .field { flex: 1 1 100%; }
+  .jc-filters .field input, .jc-filters .field select { min-height: 44px; }
+  /* The card number opens the card, so it is a target in its own right. */
+  .jc-table td.memono a { display: flex; align-items: center; min-height: 44px; }
+  .jc-filter-btns { flex: 1 1 100%; }
+  .jc-filter-btns .btn {
+    flex: 1; min-height: 44px; display: flex; align-items: center; justify-content: center;
+  }
+  .jc-table td.row-actions .btn + .btn { margin-left: 0; }
+  .jc-table .rowbtn { display: flex; align-items: center; justify-content: center; }
+}
+
+/* The card. On screen it sits on an A4 sheet turned sideways, the way the
+   other printouts sit on the desk; at phone width the sheet scrolls inside
+   its own strip rather than being squeezed. */
+.jc-print { display: flex; flex-direction: column; gap: 24px; }
+.jc-page {
+  box-sizing: border-box; flex: none; width: 297mm; height: 210mm; padding-top: 0.55in;
+  background: #fff; color: #000; box-shadow: 0 2px 14px rgba(0, 0, 0, .12);
+}
+.jc-card {
+  box-sizing: border-box; width: 8.75in; height: 5.75in; margin: 0 auto;
+  border: 1px dashed #000; padding: 0.17in 0.17in 0.1in; overflow: hidden;
+  font-family: Arial, Helvetica, sans-serif; font-size: 8.5pt; line-height: 1.2; color: #000;
+  /* The grey label cells are the card's only shading. Browsers drop
+     backgrounds on paper unless told the colours are the content. */
+  -webkit-print-color-adjust: exact; print-color-adjust: exact;
+}
+.jc-head {
+  display: flex; justify-content: space-between; align-items: baseline;
+  height: 0.3in; padding: 0 0.02in;
+}
+.jc-head h2 { margin: 0; font-family: inherit; font-size: 14pt; font-weight: 700; letter-spacing: 0; }
+.jc-head p { margin: 0; font-weight: 700; }
+.jc-head p b { font-size: 11pt; }
+.jc-card table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.jc-card th, .jc-card td {
+  border: 0.75pt solid #000; padding: 0 0.06in; text-align: left; vertical-align: middle;
+  font-size: 8.5pt; overflow: hidden; color: #000;
+}
+.jc-card th { background: #e3e3e3; font-weight: 700; }
+.jc-details th, .jc-details td { height: 0.27in; }
+.jc-details td { overflow-wrap: anywhere; }
+/* The one number every department checks against, so it is the one that
+   stands out: bold, larger, and boxed heavier than the rest of the grid. */
+.jc-details .jc-strong { border-width: 2pt; }
+.jc-details td.jc-pcs { font-weight: 700; font-size: 12pt; }
+.jc-pris span { margin-right: 0.12in; white-space: nowrap; }
+.jc-tick {
+  display: inline-block; box-sizing: border-box; width: 0.12in; height: 0.12in;
+  border: 0.75pt solid #000; vertical-align: -0.015in; margin-right: 0.03in;
+  text-align: center; font-size: 7.5pt; line-height: 0.11in; font-weight: 700;
+}
+/* A long product name must not grow the row and push the card past its cut
+   line. The order number comes first, so two lines always carry it. */
+.jc-ref {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+  overflow: hidden; line-height: 1.1;
+}
+.jc-steps { margin-top: 0.1in; }
+.jc-steps thead th { height: 0.24in; }
+.jc-steps tbody td { height: 0.42in; }
+.jc-steps td.jc-step, .jc-steps td.jc-dept { font-weight: 700; }
+.jc-steps td.jc-dept .jc-tick + .jc-tick { margin-left: 0.08in; }
+.jc-held {
+  box-sizing: border-box; height: 0.55in; margin-top: 0.08in; padding: 0.05in 0.08in;
+  border: 0.75pt solid #000; font-weight: 700;
+}
+.jc-foot { margin: 0.05in 0 0; font-size: 6.5pt; }
+.jc-note {
+  margin: 0.1in 0 0; text-align: center; color: #000;
+  font-family: Arial, Helvetica, sans-serif; font-size: 8pt;
+}
+
+/* A4 turned sideways with no margin, for job cards and nothing else.
+   A plain @page here would set every printout in the portal to landscape,
+   because the last @page rule in this file wins (see "Paper, the last word"
+   below). A named page is a page of its own: only the sheets that say
+   `page: jobcard` are printed on it, and every other printout keeps the
+   portrait 8mm page it has always had. */
+@page jobcard { size: A4 landscape; margin: 0; }
+@media print {
+  .jc-stage { overflow: visible; }
+  .jc-print { display: block; }
+  .jc-page {
+    page: jobcard; width: auto; height: auto; margin: 0; box-shadow: none !important;
+    break-after: page; page-break-after: always;
+  }
+  .jc-page:last-child { break-after: auto; page-break-after: auto; }
+}
+
+/* ============================================================================
    Paper, the last word.
 
    @page cannot be scoped to one kind of sheet: whichever @page rule comes last

@@ -61,6 +61,11 @@ const PATH_RULES: { key: ModuleKey; prefixes: string[] }[] = [
 // read it, so it belongs to neither. Its own route requires a session, and
 // admin for anything that writes.
 //
+// /jobcards and /api/jobcards are deliberately not listed either: every
+// account that signs in makes and prints inward job cards, whatever modules it
+// has. Listing them under a module would lock out whoever opens the parcels.
+// Their routes require a session for themselves.
+//
 //
 // The module a path belongs to, or null for shared things (the home page, auth,
 // admin screens) that aren't gated per feature.

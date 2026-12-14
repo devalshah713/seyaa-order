@@ -59,6 +59,12 @@ import {
   sqlListCadRequests,
   sqlListCadRows,
   sqlPutCadRequest,
+  sqlCreateJobCards,
+  sqlJobCardsForPrint,
+  sqlListJobCardRows,
+  sqlListJobCards,
+  sqlOrderRef,
+  sqlOrderRefs,
   sqlDeleteMemo,
   sqlDeleteOrder,
   sqlDeleteParties,
@@ -125,6 +131,11 @@ import {
   cadCounterKey, cadIdFor, cadNoFor, cadRowOf,
   type CadAction, type CadPatch, type CadRequest, type CadRow, type NewCadRequest,
 } from "./cadConfig";
+import {
+  JOB_CARD_LIST_CAP, jobCardCounterKey, jobCardIdFor, jobCardNoFor, jobCardRowOf, matchesJobCard,
+  orderWhatOf,
+  type JobCard, type JobCardFilter, type JobCardRow, type OrderRef, type ParcelInput,
+} from "./jobCardConfig";
 
 const DB_PATH = "memos/db.json";
 
@@ -285,6 +296,9 @@ export type DB = {
   // CADs asked of a factory before an order. Here for the same reason: a
   // request becoming an order is the one thing the two do together.
   cadRequests: CadRequest[];
+  // One card per box of a parcel received from a manufacturer. Here because it
+  // takes its numbers from the same counters and moved with the same flag.
+  jobCards: JobCard[];
   parties: Party[];
   // Set once a list's built-in names have been written in, so removing one does
   // not bring it back on the next read. `mfgSeeded` is the first version of
@@ -321,6 +335,8 @@ async function readDB(): Promise<DB> {
     quotations: db.quotations || [],
     // The same again for CAD requests, which are younger still.
     cadRequests: db.cadRequests || [],
+    // And job cards, younger again.
+    jobCards: db.jobCards || [],
     parties: db.parties || [],
   };
 }
@@ -1484,6 +1500,133 @@ export async function deleteCadRequest(id: string): Promise<boolean> {
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// Inward job cards
+//
+// One card per box of a parcel from a manufacturer. The same two stores and the
+// same numbering a CAD request has, except that a parcel's one to three boxes
+// are saved together and take consecutive numbers. Against D1 every number is
+// taken inside the one transaction that writes the cards; against the
+// document the counter is read, raised by the number of boxes and written back
+// in one pass, which is how that path has always numbered (HANDOVER.md, known
+// item 6).
+// ---------------------------------------------------------------------------
+
+// The list, as the list page needs it, narrowed and capped. Against D1 the
+// cards themselves are never read; against the document they already have
+// been, because that is what reading the document costs.
+export async function listJobCardRows(f: JobCardFilter): Promise<JobCardRow[]> {
+  if (await useSql()) return sqlListJobCardRows(f);
+  return (await readDB()).jobCards
+    .map(jobCardRowOf)
+    .filter((r) => matchesJobCard(r, f))
+    .sort((a, b) =>
+      a.createdAt !== b.createdAt
+        ? (a.createdAt < b.createdAt ? 1 : -1)
+        : a.parcelId !== b.parcelId
+          ? (a.parcelId < b.parcelId ? -1 : 1)
+          : a.boxNo - b.boxNo
+    )
+    .slice(0, JOB_CARD_LIST_CAP + 1);
+}
+
+// One card, or every box of one parcel in box order, for printing.
+export async function jobCardsForPrint(
+  by: { id: string } | { parcelId: string }
+): Promise<JobCard[]> {
+  if (await useSql()) return sqlJobCardsForPrint(by);
+  const all = (await readDB()).jobCards;
+  return "id" in by
+    ? all.filter((c) => c.id === by.id)
+    : all.filter((c) => c.parcelId === by.parcelId).sort((a, b) => a.boxNo - b.boxNo);
+}
+
+export async function peekNextJobCardNo(receivedAt: string): Promise<string> {
+  const fy = fyFromInput((receivedAt || "").slice(0, 10) || todayInput());
+  const key = jobCardCounterKey(fy);
+  if (await useSql()) return jobCardNoFor(fy, (await sqlCounter(key)) + 1);
+  const db = await readDB();
+  return jobCardNoFor(fy, (db.counters[key] || 0) + 1);
+}
+
+// The orders a box can be for, as the picker shows them. Never the orders
+// whole: the picker needs the number, what is being made and for whom.
+export async function listOrderRefs(): Promise<OrderRef[]> {
+  if (await useSql()) return sqlOrderRefs();
+  return (await readDB()).orders
+    .slice()
+    .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))
+    .map((o) => ({
+      id: o.id, orderNo: o.orderNo, customer: o.customer || "", productName: o.productName || "",
+    }));
+}
+
+export async function getOrderRef(id: string): Promise<OrderRef | null> {
+  if (await useSql()) return sqlOrderRef(id);
+  const o = (await readDB()).orders.find((x) => x.id === id);
+  return o
+    ? { id: o.id, orderNo: o.orderNo, customer: o.customer || "", productName: o.productName || "" }
+    : null;
+}
+
+// A parcel, saved as one card per box.
+//
+// `orders` is every order a box picked, already read by the caller from this
+// store, so the card records the order's own number and words and never what
+// the browser said they were.
+export async function createJobCards(
+  parcel: ParcelInput,
+  orders: Map<string, OrderRef>,
+  enteredBy: string
+): Promise<JobCard[]> {
+  const fy = fyFromInput(parcel.receivedAt.slice(0, 10));
+  const key = jobCardCounterKey(fy);
+  const now = new Date().toISOString();
+  const parcelId = randomUUID();
+  const boxCount = parcel.boxes.length;
+
+  const build = (box: ParcelInput["boxes"][number], i: number, seq: number): JobCard => {
+    const order = box.orderId ? orders.get(box.orderId) : undefined;
+    return {
+      id: jobCardIdFor(fy, seq),
+      cardNo: jobCardNoFor(fy, seq),
+      fy,
+      seq,
+      parcelId,
+      mfg: parcel.mfg,
+      challanNo: parcel.challanNo,
+      receivedAt: parcel.receivedAt,
+      parcelPcs: parcel.parcelPcs,
+      boxNo: i + 1,
+      boxCount,
+      priority: box.priority,
+      pcs: box.pcs,
+      ...(order
+        ? { orderId: order.id, orderNo: order.orderNo, orderWhat: orderWhatOf(order) }
+        : box.client ? { client: box.client } : {}),
+      enteredBy,
+      createdAt: now,
+      updatedAt: now,
+    };
+  };
+
+  if (await useSql()) {
+    // Built with serial 0; the database puts in each one's real number.
+    return sqlCreateJobCards(parcel.boxes.map((b, i) => build(b, i, 0)), key, {
+      id: numberTemplate((seq) => jobCardIdFor(fy, seq)),
+      no: numberTemplate((seq) => jobCardNoFor(fy, seq)),
+    });
+  }
+
+  const db = await readDB();
+  const first = (db.counters[key] || 0) + 1;
+  db.counters[key] = first + boxCount - 1;
+  const cards = parcel.boxes.map((b, i) => build(b, i, first + i));
+  db.jobCards.push(...cards);
+  await writeDB(db);
+  return cards;
+}
+
 export async function listEvents(): Promise<StockEvent[]> {
   if (await useSql()) return sqlListEvents();
   return (await readDB()).events;
@@ -1772,7 +1915,7 @@ export async function deleteMemo(id: string): Promise<boolean> {
 // restore preserves the serial-number sequence.
 export async function exportDb(): Promise<DB> {
   if (await useSql()) {
-    const [counters, memos, events, orders, quotations, cadRequests, parties] = await Promise.all([
+    const [counters, memos, events, orders, quotations, cadRequests, jobCards, parties] = await Promise.all([
       sqlCounters(),
       sqlListMemos(),
       sqlListEvents(),
@@ -1782,10 +1925,13 @@ export async function exportDb(): Promise<DB> {
       sqlListQuotations(),
       // And the CAD book, for the same reason.
       sqlListCadRequests(),
+      // And the job cards.
+      sqlListJobCards(),
       sqlAllParties(),
     ]);
     return {
-      counters, memos: memos.map(normalize), events, orders, quotations, cadRequests, parties,
+      counters, memos: memos.map(normalize), events, orders, quotations, cadRequests, jobCards,
+      parties,
     };
   }
   return readDB();
@@ -1824,6 +1970,8 @@ export async function importDb(db: DB): Promise<void> {
     quotations: Array.isArray(db?.quotations) ? db.quotations : [],
     // The CAD book likewise; a backup from before it existed has none.
     cadRequests: Array.isArray(db?.cadRequests) ? db.cadRequests : [],
+    // Job cards likewise.
+    jobCards: Array.isArray(db?.jobCards) ? db.jobCards : [],
     parties: Array.isArray(db?.parties) ? db.parties : [],
   };
   await writeDB(safe);

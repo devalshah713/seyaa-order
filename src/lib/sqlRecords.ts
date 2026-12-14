@@ -349,6 +349,49 @@ ON CONFLICT(counter_key) DO UPDATE SET value = value + ?`,
   return JSON.parse(doc) as T;
 }
 
+// Several records from one book, each under its own number, in one
+// transaction.
+//
+// The boxes of one parcel are the only user: one to three job cards, saved
+// together, that must take consecutive numbers. takeNextNumber() once per box
+// would be one transaction per box, and a parcel saved at the same moment by
+// somebody else could take a number in between, so box 2 of 3 would not follow
+// box 1. Here every raise and every insert goes in one batch, which D1 runs as
+// one transaction: each insert reads the counter its own raise has just moved,
+// so the run is consecutive, and two parcels at once are two transactions run
+// one after the other. If any record fails, every number in the run unwinds.
+export async function takeNextNumbers<T>(
+  table: string,
+  columns: SqlColumn<T>[],
+  records: T[],
+  counters: { table: string; key: string },
+  templates: { id: string; no: string },
+  fields: NumberFields
+): Promise<T[]> {
+  if (records.length === 0) return [];
+  const statements: { query: string; params: unknown[] }[] = [];
+  for (const record of records) {
+    statements.push({
+      query: `INSERT INTO ${counters.table} (counter_key, value) VALUES (?, 1)
+ON CONFLICT(counter_key) DO UPDATE SET value = value + 1`,
+      params: [counters.key],
+    });
+    statements.push(
+      insertWithNumberCall(table, columns, record, templates, fields, counters.table, counters.key)
+    );
+  }
+
+  const results = await sqlBatch<{ doc: string }>(statements);
+  return records.map((_, i) => {
+    // Every second statement is an insert, in the order the records were given.
+    const doc = results[i * 2 + 1]?.results?.[0]?.doc;
+    if (!doc) {
+      throw new Error("The records were not saved, so no numbers were taken. Nothing was changed.");
+    }
+    return JSON.parse(doc) as T;
+  });
+}
+
 // --- Counters and flags ------------------------------------------------------
 //
 // Every module keeps its own pair of these tables, with the same two columns in
