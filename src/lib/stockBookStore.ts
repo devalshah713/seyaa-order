@@ -64,8 +64,9 @@ import {
   sqlImportedEntries,
   sqlDeleteUnchangedImported,
   type ImportSummary,
+  sqlRaiseStockCounter,
 } from "./stockBookSql";
-import { importedEntryId, type ImportPiece } from "./stockImport";
+import { importedEntryId, portalNumberOf, type ImportPiece } from "./stockImport";
 import { jobCardsForStockNos, memosForStockNos } from "./memoStore";
 import { qcRowsForStockNos } from "./qcStore";
 import { loadPrices } from "./priceStore";
@@ -743,8 +744,14 @@ export async function importStockBatch(
     updatedAt: mark.at,
   }));
 
+  // The highest number in the Stock Book's own series (S0001) in this batch.
+  // The counter is moved up to it, never down, so the next piece taken into
+  // stock by hand is given a number nobody has yet.
+  const highest = Math.max(0, ...entries.map((e) => portalNumberOf(e.stockNo)));
+
   if (await useSql()) {
     const added = await sqlImportStockEntries(entries);
+    if (highest) await sqlRaiseStockCounter(highest);
     const got = new Set(added.map(stockKey));
     return { added, skipped: entries.filter((e) => !got.has(stockKey(e.stockNo))).map((e) => e.stockNo) };
   }
@@ -764,8 +771,9 @@ export async function importStockBatch(
     have.add(stockKey(e.stockNo));
     added.push(e.stockNo);
   }
-  // The counter (db.seq) is written back exactly as it was read.
-  if (added.length) await writeDB(db);
+  const raised = highest > (db.seq || 0);
+  if (raised) db.seq = highest;
+  if (added.length || raised) await writeDB(db);
   return { added, skipped };
 }
 

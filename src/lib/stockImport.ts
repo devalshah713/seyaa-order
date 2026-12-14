@@ -58,6 +58,9 @@ export type ParsedSheet = {
   // capitals ("PRATIK C6" and "PRATIKC6"). Imported as written; said so the
   // office can tidy the sheet if it wants to.
   lookAlikes: { column: string; values: string[] }[];
+  // Columns this workbook does not have. Older stock sheets lack some; their
+  // pieces come in with those fields left empty rather than not at all.
+  missingColumns: string[];
 };
 
 // --- Finding the columns -------------------------------------------------------
@@ -92,6 +95,17 @@ const COLUMNS = {
 } as const;
 
 type Field = keyof typeof COLUMNS;
+
+// Where an older sheet keeps the same figure under another heading. An old
+// sheet with no per-line breakup still says how heavy the piece's diamonds are
+// in all and how many there are, which is better than an empty line.
+//
+// The office's older workbook (tab STOCK) names the per-line figures "Stone
+// Weight Breakup" and "Stone Pcs.", so those are read first.
+const FALLBACK: Partial<Record<Field, string[]>> = {
+  breakupWt: ["Stone Weight Breakup", "TOTAL DIAMOND WEIGHT"],
+  pcs: ["Stone Pcs.", "TOTAL DIA PCS.", "Total Stone Pcs"],
+};
 
 // The fields that belong to the piece as a whole. A row with any of these and
 // no stock number is a piece whose number is missing, not another diamond line.
@@ -173,35 +187,39 @@ export function findStockSheet(sheets: Sheet[]): Sheet {
 export function parseStockSheet(sheet: Sheet): ParsedSheet {
   const rows = sheet.data;
 
-  // The header row is the one naming Sr. No., DATE and DESIGN, found by name
-  // rather than assumed to be the first.
+  // The header row is the one naming Sr. No. and at least two more of the
+  // columns this import reads, found by name rather than assumed to be the
+  // first. Older sheets do not all have every column.
+  const known = new Set(Object.values(COLUMNS).map(headerKey));
   let headerAt = -1;
   for (let i = 0; i < Math.min(rows.length, 30); i++) {
     const keys = new Set((rows[i] || []).map(headerKey));
-    if (keys.has(headerKey(COLUMNS.stockNo)) && keys.has(headerKey(COLUMNS.date)) && keys.has(headerKey(COLUMNS.design))) {
+    const others = [...keys].filter((k) => k !== headerKey(COLUMNS.stockNo) && known.has(k)).length;
+    if (keys.has(headerKey(COLUMNS.stockNo)) && others >= 2) {
       headerAt = i;
       break;
     }
   }
   if (headerAt < 0) {
-    throw new ImportError(`The Stock tab has no heading row with "Sr. No.", "DATE" and "DESIGN" in it.`);
+    throw new ImportError(`The Stock tab has no heading row with "Sr. No." and the other stock columns in it.`);
   }
 
   const header = (rows[headerAt] || []).map(headerKey);
   const col = {} as Record<Field, number>;
   const missing: string[] = [];
   for (const [field, name] of Object.entries(COLUMNS) as [Field, string][]) {
-    const at = header.indexOf(headerKey(name));
+    let at = header.indexOf(headerKey(name));
+    for (const alt of FALLBACK[field] || []) {
+      if (at < 0) at = header.indexOf(headerKey(alt));
+    }
+    // A column the sheet does not have is read as empty on every row.
     if (at < 0) missing.push(name);
     col[field] = at;
-  }
-  if (missing.length) {
-    throw new ImportError(`The Stock tab is missing these columns: ${missing.join(", ")}.`);
   }
 
   const out: ParsedSheet = {
     sheetName: sheet.sheet, headerRow: headerAt + 1, numbered: 0, pieces: [],
-    continuation: 0, empty: [], problems: [], lookAlikes: [],
+    continuation: 0, empty: [], problems: [], lookAlikes: [], missingColumns: missing,
   };
 
   // The piece the next diamond line belongs to: the last numbered row, as long
@@ -216,8 +234,14 @@ export function parseStockSheet(sheet: Sheet): ParsedSheet {
     const cells = {} as Record<Field, unknown>;
     const text = {} as Record<Field, string>;
     for (const f of Object.keys(COLUMNS) as Field[]) {
-      cells[f] = raw[col[f]];
-      text[f] = cellText(raw[col[f]]);
+      cells[f] = col[f] < 0 ? undefined : raw[col[f]];
+      text[f] = col[f] < 0 ? "" : cellText(raw[col[f]]);
+      // The old sheet's template rows repeat the heading in the cell
+      // ("COMMENTS", "Design Number"). That is an empty cell, not a value.
+      if (text[f] && col[f] >= 0 && headerKey(text[f]) === header[col[f]]) {
+        text[f] = "";
+        cells[f] = undefined;
+      }
     }
     const anyCell = raw.some((v) => cellText(v) !== "");
     if (!anyCell) {
@@ -230,12 +254,17 @@ export function parseStockSheet(sheet: Sheet): ParsedSheet {
     const hasPieceData = PIECE_FIELDS.some((f) => text[f] !== "");
     const hasLine = LINE_FIELDS.some((f) => text[f] !== "");
 
-    // Numbers that are not numbers stop the row; anything else is kept as
-    // written.
-    const notNumbers = NUMBER_FIELDS.filter((f) => text[f] !== "" && !isNumberText(text[f]));
-    const numberWhy = notNumbers.length
-      ? `${notNumbers.map((f) => COLUMNS[f]).join(", ")} ${notNumbers.length > 1 ? "are" : "is"} not a number`
-      : "";
+    // A figure that is not a number ("NA", "-", "1.40 cts") cannot be priced
+    // or added up, so the field is left empty, and what was written goes into
+    // the piece's comments so nothing typed is lost. The owner asked for every
+    // piece to come in with what it has rather than be held back.
+    const notes: string[] = [];
+    for (const f of NUMBER_FIELDS) {
+      if (text[f] !== "" && !isNumberText(text[f])) {
+        notes.push(`${COLUMNS[f]} written as "${text[f]}"`);
+        text[f] = "";
+      }
+    }
     const line: StockLine = {
       breakupWt: text.breakupWt, pcs: text.pcs, shape: text.shape, sieve: text.sieve, code: text.code,
     };
@@ -253,13 +282,13 @@ export function parseStockSheet(sheet: Sheet): ParsedSheet {
         const p = current.piece as unknown as Record<string, string>;
         const differs = PIECE_FIELDS.filter((f) => text[f] !== "" && f !== "date" && text[f] !== p[f]);
         if (differs.length || (text.date && readDate(cells.date).value !== p.date)) {
-          const names = [...(text.date && readDate(cells.date).value !== p.date ? ["DATE"] : []), ...differs.map((f) => COLUMNS[f])];
-          problem(rowNo, current.stockNo, `This diamond line of ${current.stockNo} has its own ${names.join(", ")}, different from the piece's.`);
-          bad.add(current.piece);
-          continue;
+          // Kept as a line of the piece; the details it disagrees on are
+          // written into the comments for the office to look at.
+          for (const f of differs) notes.push(`${COLUMNS[f]} "${text[f]}"`);
+          if (text.date && readDate(cells.date).value !== p.date) notes.push(`DATE "${readDate(cells.date).value}"`);
         }
       }
-      if (!hasLine && !text.comments) {
+      if (!hasLine && !text.comments && !notes.length) {
         // Only the columns this import does not read (money, pointers, totals).
         // Nothing to take in, and nothing lost by leaving it.
         continue;
@@ -272,20 +301,12 @@ export function parseStockSheet(sheet: Sheet): ParsedSheet {
         problem(rowNo, current.stockNo, `This diamond line belongs to ${current.stockNo} on row ${current.row}, which is not being imported.`);
         continue;
       }
-      if (numberWhy) {
-        problem(rowNo, current.stockNo, `A diamond line of ${current.stockNo}: ${numberWhy}.`);
-        bad.add(current.piece);
-        continue;
-      }
-      // A note written on a further line is kept with the piece, once.
-      if (text.comments) {
-        const said = current.piece.comments.split(" | ");
-        if (!said.includes(text.comments)) {
-          current.piece.comments = current.piece.comments
-            ? `${current.piece.comments} | ${text.comments}`
-            : text.comments;
-        }
-      }
+      // A note written on a further line is kept with the piece, once, and
+      // so is anything this line had that could not go in a field.
+      if (text.comments) addNote(current.piece, text.comments);
+      if (notes.length) addNote(current.piece, `Row ${rowNo}: ${notes.join("; ")}`);
+      line.breakupWt = text.breakupWt;
+      line.pcs = text.pcs;
       if (hasLine) {
         current.piece.lines.push(line);
         out.continuation++;
@@ -298,24 +319,20 @@ export function parseStockSheet(sheet: Sheet): ParsedSheet {
 
     // Nothing but a stock number and perhaps a description: a row started and
     // never filled in. The owner says these are mistakes.
-    const empty = !text.date && !text.goldDetails && !text.grossWt && !text.netWt && !hasLine;
+    // Anything at all beyond the number and a description is a piece worth
+    // taking in, however little of it there is.
+    const empty = !hasLine && PIECE_FIELDS.every((f) => f === "design" || text[f] === "");
     if (empty) {
       out.empty.push({ row: rowNo, stockNo, why: "Empty row, not imported" });
       current = { piece: null, stockNo, row: rowNo };
       continue;
     }
 
+    // A date that cannot be read is left empty and kept in the comments.
     const date = readDate(cells.date);
-    const whys: string[] = [];
-    if (!date.ok) whys.push(`DATE "${date.value}" is not a date`);
-    if (numberWhy) whys.push(numberWhy);
-    if (looksLikePortalNumber(stockNo)) {
-      whys.push("this looks like the Stock Book's own numbering (S0001), which the portal gives out itself");
-    }
-    if (whys.length) {
-      problem(rowNo, stockNo, sentence(whys.join("; ")));
-      current = { piece: null, stockNo, row: rowNo };
-      continue;
+    if (!date.ok || (date.value && !validIsoDate(date.value))) {
+      notes.push(`DATE written as "${date.value}"`);
+      date.value = "";
     }
 
     const piece: ImportPiece = {
@@ -334,8 +351,9 @@ export function parseStockSheet(sheet: Sheet): ParsedSheet {
       netWt: text.netWt,
       partyName: text.partyName,
       comments: text.comments,
-      lines: hasLine ? [line] : [],
+      lines: LINE_FIELDS.some((f) => text[f] !== "") ? [{ ...line, breakupWt: text.breakupWt, pcs: text.pcs }] : [],
     };
+    if (notes.length) addNote(piece, notes.join("; "));
     out.pieces.push(piece);
     current = { piece, stockNo, row: rowNo };
   }
@@ -363,11 +381,21 @@ export function parseStockSheet(sheet: Sheet): ParsedSheet {
   return out;
 }
 
-const sentence = (s: string) => s.charAt(0).toUpperCase() + s.slice(1) + ".";
+// A note added to a piece's comments, once.
+function addNote(piece: ImportPiece, note: string) {
+  const said = piece.comments ? piece.comments.split(" | ") : [];
+  if (said.includes(note)) return;
+  piece.comments = piece.comments ? `${piece.comments} | ${note}` : note;
+}
 
-// S0001, S0412: the numbers the Stock Book hands out itself. A sheet number
-// like that would one day meet the same number issued by the portal.
-export const looksLikePortalNumber = (stockNo: string): boolean => /^S\d+$/i.test(stockNo.trim());
+// S0001, S0412: the numbers the Stock Book hands out itself. The office's
+// older sheets use the same series, so such a number is taken in as it stands
+// and the Stock Book's own counter is moved past it (see importStockBatch), so
+// the portal never hands out a number that is already in the book.
+export function portalNumberOf(stockNo: string): number {
+  const m = /^S(\d+)$/i.exec(stockNo.trim());
+  return m ? Number(m[1]) : 0;
+}
 
 function lookAlikes(pieces: ImportPiece[]): { column: string; values: string[] }[] {
   const columns: [string, (p: ImportPiece) => string[]][] = [
@@ -398,12 +426,12 @@ function lookAlikes(pieces: ImportPiece[]): { column: string; values: string[] }
 
 // --- The server's own check of one piece ----------------------------------------
 
-const LIMITS: Partial<Record<keyof ImportPiece, number>> = { comments: 2000 };
+const LIMITS: Partial<Record<keyof ImportPiece, number>> = { comments: 6000 };
 const TEXT_FIELDS = [
   "stockNo", "date", "design", "designNo", "category", "subCategory", "subSubCategory",
   "location", "goldDetails", "inchSize", "grossWt", "netWt", "partyName", "comments",
 ] as const;
-const MAX_LINES = 40;
+const MAX_LINES = 150;
 
 // One piece as a request carried it, checked as if the browser had never seen
 // it. Gives back the piece, cleaned, or the reason it is refused.
@@ -427,9 +455,6 @@ export function checkImportPiece(raw: unknown): { piece: ImportPiece } | { error
   if (!piece.row) return { error: `${who}: the sheet row is missing.` };
   if (piece.stockNo.length > 40) return { error: `${who}: the stock number is too long.` };
   if (!stockKey(piece.stockNo)) return { error: `${who}: the stock number has no letters or digits in it.` };
-  if (looksLikePortalNumber(piece.stockNo)) {
-    return { error: `${who} looks like the Stock Book's own numbering, which the portal gives out itself.` };
-  }
   if (piece.date && !validIsoDate(piece.date)) return { error: `${who}: the date is not a date.` };
   for (const f of ["grossWt", "netWt"] as const) {
     if (piece[f] && !isNumberText(piece[f])) return { error: `${who}: ${f === "grossWt" ? "gross" : "net"} weight is not a number.` };
@@ -453,7 +478,9 @@ export function checkImportPiece(raw: unknown): { piece: ImportPiece } | { error
     if (line.breakupWt || line.pcs || line.shape || line.sieve || line.code) piece.lines.push(line);
   }
 
-  const empty = !piece.date && !piece.goldDetails && !piece.grossWt && !piece.netWt && piece.lines.length === 0;
+  const empty = piece.lines.length === 0 && PIECE_FIELDS.every(
+    (f) => f === "design" || !(piece as unknown as Record<string, string>)[f]
+  );
   if (empty) return { error: `${who} is an empty row.` };
   return { piece };
 }

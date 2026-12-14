@@ -242,6 +242,12 @@ export default function ImportClient() {
             <div className="si-done">Every piece in this file is already in the Stock Book. Nothing to add.</div>
           )}
 
+          {parsed.missingColumns.length > 0 && (
+            <p className="hint">
+              This file has no {parsed.missingColumns.join(", ")} column{parsed.missingColumns.length > 1 ? "s" : ""}.
+              <br />Those fields are left empty on every piece. Everything else is taken in.
+            </p>
+          )}
           <Notes title="Rows with a problem" notes={parsed.problems} open />
           <Details title={`Already in the Stock Book (${parsed.pieces.length - toAdd.length})`} show={!!existing && parsed.pieces.length > toAdd.length}>
             <div className="si-list">

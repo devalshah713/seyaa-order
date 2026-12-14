@@ -43,6 +43,7 @@ import {
   startsWith,
   stockKeyColumn,
 } from "./sqlRecords";
+import { sqlRaiseCounterValue } from "./sqlRecords";
 import type { StockEntry, StockLine, StockRow } from "./stockBookConfig";
 
 function parseDoc(row: { doc: string }): StockEntry {
@@ -422,6 +423,13 @@ WHERE ${stockKeyColumn("stock_no")} IN (SELECT value FROM json_each(?))`,
 // No counter is touched: an imported entry keeps the sheet's own stock number
 // and carries an id of its own (SBI-...), so S0001-style numbering carries on
 // from where it stood.
+// The Stock Book's own counter moved up to `value`, never down. An imported
+// sheet whose numbers are in the book's own series (S4206) moves it, so a piece
+// taken into stock by hand afterwards is not given a number already in use.
+export async function sqlRaiseStockCounter(value: number): Promise<void> {
+  await sqlRaiseCounterValue(STOCK_COUNTER_TABLE, STOCK_SEQ, value);
+}
+
 export async function sqlImportStockEntries(entries: StockEntry[]): Promise<string[]> {
   if (entries.length === 0) return [];
   const names = columnNames(STOCK_COLUMNS);
