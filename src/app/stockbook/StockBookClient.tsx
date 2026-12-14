@@ -141,6 +141,14 @@ export default function StockBookClient({
   const pickedShown = useMemo(() => shown.filter((e) => picked.has(e.id)), [shown, picked]);
   const allShownPicked = shown.length > 0 && pickedShown.length === shown.length;
   const busy = progress !== "";
+  // Kept rows an admin may still take out: on a memo or QC record, not on a
+  // job card.
+  const overridable = outcome
+    ? outcome.keptRows.filter((e) => {
+        const why = outcome.kept.find((k) => k.stockNo === e.stockNo)?.why || "";
+        return !why.startsWith("on job card");
+      })
+    : [];
 
   const pick = (id: string, on: boolean) =>
     setPicked((prev) => {
@@ -149,22 +157,28 @@ export default function StockBookClient({
       return next;
     });
 
-  async function deleteMany() {
-    const chosen = pickedShown;
+  async function deleteMany(force = false, list?: StockRow[]) {
+    const chosen = list || pickedShown;
     const n = chosen.length;
     if (!n) return;
     const names = chosen.slice(0, 5).map((e) => e.stockNo).join(", ");
     const rest = n > 5 ? ` and ${plain(n - 5)} more` : "";
     if (!window.confirm(
-      `Delete ${plain(n)} ${n === 1 ? "entry" : "entries"} from the Stock Book?\n\n` +
-      `${names}${rest}\n\n` +
-      "Any entry whose stock number is on a job card, a memo or a QC record will be kept. " +
-      "This cannot be undone."
+      force
+        ? `Delete ${plain(n)} ${n === 1 ? "entry" : "entries"} from the Stock Book anyway?\n\n` +
+          `${names}${rest}\n\n` +
+          "The memos and QC records they are on stay exactly as they are. " +
+          "Only the Stock Book entries go. A piece on a job card is still kept. " +
+          "This cannot be undone."
+        : `Delete ${plain(n)} ${n === 1 ? "entry" : "entries"} from the Stock Book?\n\n` +
+          `${names}${rest}\n\n` +
+          "Any entry whose stock number is on a job card, a memo or a QC record will be kept. " +
+          "This cannot be undone."
     )) return;
 
     setError("");
     setOutcome(null);
-    const done: BulkOutcome = { deleted: [], kept: [], missing: 0 };
+    const done: BulkOutcome = { deleted: [], kept: [], missing: 0, keptRows: [] };
     const stockNoOf = new Map(chosen.map((e) => [e.id, e.stockNo]));
     try {
       // Fifty to a request: the server refuses more, so each request stays
@@ -175,7 +189,7 @@ export default function StockBookClient({
         const res = await fetch("/api/stockbook/delete", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ids }),
+          body: JSON.stringify({ ids, force }),
         });
         const data = await res.json().catch(() => null);
         if (!res.ok) throw new Error(data?.error || "Could not delete.");
@@ -189,6 +203,8 @@ export default function StockBookClient({
       setError(err instanceof Error ? err.message : "Could not delete.");
     } finally {
       setProgress("");
+      const keptNos = new Set(done.kept.map((k) => k.stockNo));
+      done.keptRows = chosen.filter((e) => keptNos.has(e.stockNo));
       setOutcome(done);
       setPicked(new Set());
       const goneNos = new Set(done.deleted);
@@ -279,6 +295,17 @@ export default function StockBookClient({
               {outcome.kept.map((k, i) => <li key={i}><b>{k.stockNo}</b> {k.why}</li>)}
             </ul>
           )}
+          {/* The owner's override: a piece on a memo or QC record can still be
+              taken out of the Stock Book, the memo keeping its line. Never a
+              piece on a job card. */}
+          {isAdmin && !busy && overridable.length > 0 && (
+            <p>
+              <button type="button" className="btn"
+                onClick={() => deleteMany(true, overridable)}>
+                Delete {plain(overridable.length)} anyway, keep the memos
+              </button>
+            </p>
+          )}
           <button type="button" className="linkbtn" onClick={() => setOutcome(null)}>Close</button>
         </div>
       )}
@@ -299,7 +326,7 @@ export default function StockBookClient({
             {progress || (pickedShown.length ? `${plain(pickedShown.length)} selected` : "")}
           </span>
           {pickedShown.length > 0 && (
-            <button type="button" className="btn sb-bulk-del" disabled={busy} onClick={deleteMany}>
+            <button type="button" className="btn sb-bulk-del" disabled={busy} onClick={() => deleteMany()}>
               Delete {plain(pickedShown.length)} {pickedShown.length === 1 ? "entry" : "entries"}
             </button>
           )}
@@ -488,6 +515,8 @@ type BulkOutcome = {
   deleted: string[];
   kept: { stockNo: string; why: string }[];
   missing: number;
+  // The rows behind `kept`, so an admin can delete them anyway.
+  keptRows: StockRow[];
 };
 
 // A figure as it is read out loud: 1000 is a thousand, written "1,000". The

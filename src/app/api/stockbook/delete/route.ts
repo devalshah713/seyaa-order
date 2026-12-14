@@ -38,7 +38,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   }
 
   try {
-    return NextResponse.json(await deleteStockEntries(ids as string[]));
+    return NextResponse.json(await deleteStockEntries(ids as string[], { force: body.force === true }));
   } catch (err) {
     if (err instanceof PartlyDeletedError) return bad(err.message, 503);
     // Anything else was thrown before removing began: the book, a job card,

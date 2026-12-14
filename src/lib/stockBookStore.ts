@@ -443,7 +443,15 @@ export type BulkDeleteResult = {
   missing: string[]; // ids that were not in the book (already gone)
 };
 
-export async function deleteStockEntries(ids: string[]): Promise<BulkDeleteResult> {
+// `force` is the owner's override, admin only and asked for twice on the page:
+// an entry whose number is on a memo or a QC record goes from the Stock Book
+// all the same, and the memo or QC record keeps its line as it was written.
+// A number on a job card is still kept even then, because the card checks its
+// numbers against this book and would be left holding a piece that is gone.
+export async function deleteStockEntries(
+  ids: string[],
+  opts: { force?: boolean } = {}
+): Promise<BulkDeleteResult> {
   const unique = [...new Set(ids)];
   if (unique.length === 0) return { deleted: [], kept: [], missing: [] };
   const sql = await useSql();
@@ -466,7 +474,8 @@ export async function deleteStockEntries(ids: string[]): Promise<BulkDeleteResul
   const go: StockEntry[] = [];
   for (const e of found) {
     const used = usedOn.get(stockKey(e.stockNo));
-    if (used) kept.push({ stockNo: e.stockNo, why: used });
+    const overridden = !!used && !!opts.force && !used.startsWith("on job card");
+    if (used && !overridden) kept.push({ stockNo: e.stockNo, why: used });
     else go.push(e);
   }
 
