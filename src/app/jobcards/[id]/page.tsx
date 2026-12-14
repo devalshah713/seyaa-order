@@ -8,6 +8,7 @@ import {
 import { currentSession } from "@/lib/currentUser";
 import { canUseModule } from "@/lib/access";
 import JobCardWork from "./JobCardWork";
+import DeleteJobCard from "./DeleteJobCard";
 
 export const metadata = { title: "Job Card — Seyaa Solitaire" };
 export const dynamic = "force-dynamic";
@@ -21,12 +22,13 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
   );
 }
 
-const cardLink = (id: string, no: string) => (
-  <Link href={`/jobcards/${encodeURIComponent(id)}`}>{no}</Link>
-);
+// A card this one is tied to. A deleted card is named, marked "(deleted)",
+// and not linked, so nobody is sent to a page that is not there.
+const cardLink = (id: string, no: string, gone: Set<string>) =>
+  gone.has(id) ? <>{no} (deleted)</> : <Link href={`/jobcards/${encodeURIComponent(id)}`}>{no}</Link>;
 
 // One line of the trail, in the words the office uses.
-function said(e: JobCardEvent, card: JobCard): React.ReactNode {
+function said(e: JobCardEvent, card: JobCard, gone: Set<string>): React.ReactNode {
   switch (e.kind) {
     case "stock":
       return e.corrected
@@ -36,7 +38,7 @@ function said(e: JobCardEvent, card: JobCard): React.ReactNode {
       return (
         <>
           QC: {e.failed} failed, {e.passed} passed. Failed pieces moved to{" "}
-          {card.splitTo?.id ? cardLink(card.splitTo.id, card.splitTo.cardNo) : "a new card"}
+          {card.splitTo?.id ? cardLink(card.splitTo.id, card.splitTo.cardNo, gone) : "a new card"}
         </>
       );
     case "failed":
@@ -45,7 +47,7 @@ function said(e: JobCardEvent, card: JobCard): React.ReactNode {
       return (
         <>
           Made at QC for {e.failed} failed {e.failed === 1 ? "piece" : "pieces"} from{" "}
-          {card.splitFrom ? cardLink(card.splitFrom.id, card.splitFrom.cardNo) : "another card"}
+          {card.splitFrom ? cardLink(card.splitFrom.id, card.splitFrom.cardNo, gone) : "another card"}
         </>
       );
     case "passed":
@@ -114,8 +116,20 @@ export default async function JobCardPage(props: {
     }
   }
 
+  // The cards this one was split from or into may have been deleted since.
+  // At most two reads. A read that fails leaves the link as it is: only a
+  // card known to be gone is called deleted.
+  const gone = new Set<string>();
+  await Promise.all(
+    [c.splitFrom?.id, c.splitTo?.id].filter((x): x is string => !!x).map(async (linked) => {
+      try {
+        if (!(await getJobCard(linked))) gone.add(linked);
+      } catch {}
+    })
+  );
+
   const ref = jobCardRef({ ...c, splitFrom: undefined });
-  const justSplit = !!split && c.splitTo?.id === split;
+  const justSplit = !!split && c.splitTo?.id === split && !gone.has(split);
 
   return (
     <div className="wrap jc-one">
@@ -152,7 +166,7 @@ export default async function JobCardPage(props: {
       {status === "failed" && (
         <div className="notice">
           {c.splitFrom ? (
-            <>These pieces failed QC on {cardLink(c.splitFrom.id, c.splitFrom.cardNo)}. </>
+            <>These pieces failed QC on {cardLink(c.splitFrom.id, c.splitFrom.cardNo, gone)}. </>
           ) : (
             <>Every piece in this box failed QC. </>
           )}
@@ -177,6 +191,7 @@ export default async function JobCardPage(props: {
         >
           Reprint this card
         </Link>
+        {isAdmin && <DeleteJobCard id={c.id} cardNo={c.cardNo} />}
       </div>
 
       <section className="ord-facts jc-facts">
@@ -214,14 +229,14 @@ export default async function JobCardPage(props: {
         <section className="ord-facts jc-facts">
           <h2>Related cards</h2>
           {c.splitFrom && (
-            <Row label="Split from">{cardLink(c.splitFrom.id, c.splitFrom.cardNo)}</Row>
+            <Row label="Split from">{cardLink(c.splitFrom.id, c.splitFrom.cardNo, gone)}</Row>
           )}
           {c.splitTo?.id && (
-            <Row label="Failed pieces on">{cardLink(c.splitTo.id, c.splitTo.cardNo)}</Row>
+            <Row label="Failed pieces on">{cardLink(c.splitTo.id, c.splitTo.cardNo, gone)}</Row>
           )}
           {siblings.map((s) => (
             <Row key={s.id} label={`Box ${s.boxNo} of ${s.boxCount}`}>
-              {cardLink(s.id, s.cardNo)}
+              {cardLink(s.id, s.cardNo, gone)}
             </Row>
           ))}
           {siblingsError && <p className="hint">{siblingsError}</p>}
@@ -242,7 +257,7 @@ export default async function JobCardPage(props: {
           {(c.trail || []).map((e, i) => (
             <li key={i}>
               <span>{formatMoment(e.at)} · {e.by}</span>
-              {said(e, c)}
+              {said(e, c, gone)}
             </li>
           ))}
         </ol>

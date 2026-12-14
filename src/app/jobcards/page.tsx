@@ -1,9 +1,9 @@
 import Link from "next/link";
-import { listJobCardRows } from "@/lib/memoStore";
+import { jobCardNosIn, listJobCardRows } from "@/lib/memoStore";
 import {
-  JOB_CARD_LIST_CAP, JOB_DEPTS, JOB_PRIORITIES, JOB_STATES, deptLabel, formatReceived,
-  priorityLabel, readJobCardFilter, type JobCardRow,
+  JOB_CARD_LIST_CAP, JOB_DEPTS, JOB_PRIORITIES, JOB_STATES, readJobCardFilter, type JobCardRow,
 } from "@/lib/jobCardConfig";
+import JobCardTable from "./JobCardTable";
 import { currentSession } from "@/lib/currentUser";
 import { canUseModule } from "@/lib/access";
 
@@ -44,6 +44,18 @@ export default async function JobCardsPage(props: {
   }
   const more = rows.length > JOB_CARD_LIST_CAP;
   if (more) rows = rows.slice(0, JOB_CARD_LIST_CAP);
+
+  // A split card whose original has been deleted says so. One question for
+  // the whole page. If it cannot be answered nothing is marked: only a card
+  // known to be gone is called deleted.
+  let goneParents: string[] = [];
+  const parents = [...new Set(rows.map((r) => r.splitFrom).filter(Boolean))];
+  if (parents.length) {
+    try {
+      const still = await jobCardNosIn(parents);
+      goneParents = parents.filter((n) => !still.has(n));
+    } catch {}
+  }
 
   return (
     <div className="wrap jc-list">
@@ -111,63 +123,12 @@ export default async function JobCardsPage(props: {
               ? `Showing the first ${JOB_CARD_LIST_CAP}. Search or filter to find another card.`
               : `${rows.length} ${rows.length === 1 ? "card" : "cards"}. Open cards first: urgent, then medium, then low, the oldest first.`}
           </p>
-          <table className="history orders-table jc-table">
-            <thead>
-              <tr>
-                <th>Job card</th><th>Where it is</th><th>Parcel</th><th>Received</th>
-                <th>Priority</th><th>Pieces</th><th>Client / order</th><th></th>
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((r) => (
-                <tr key={r.id}>
-                  <td className="memono">
-                    <Link href={`/jobcards/${encodeURIComponent(r.id)}`}>{r.cardNo}</Link>
-                    <div className="ev-meta">
-                      {r.splitFrom ? `QC split from ${r.splitFrom}` : `Box ${r.boxNo} of ${r.boxCount}`}
-                    </div>
-                  </td>
-                  <td data-label="Where it is">
-                    <span className={`jc-state jc-dept-${r.dept}`}>{deptLabel(r.dept)}</span>
-                  </td>
-                  <td>
-                    <strong>{r.mfg}</strong>
-                    <div className="ev-meta">Challan {r.challanNo}</div>
-                  </td>
-                  <td data-label="Received">{formatReceived(r.receivedAt)}</td>
-                  <td data-label="Priority">
-                    <span className={`jc-pri-tag jc-pri-${r.priority}`}>{priorityLabel(r.priority)}</span>
-                  </td>
-                  <td data-label="Pieces" className="num">
-                    {r.pcs} <span className="ev-meta">of {r.parcelPcs} in the parcel</span>
-                  </td>
-                  <td data-label="Client / order">
-                    {r.orderId && seesOrders ? (
-                      <Link href={`/orders/${encodeURIComponent(r.orderId)}`}>{r.ref}</Link>
-                    ) : (
-                      r.ref || <span className="hint">None</span>
-                    )}
-                  </td>
-                  <td className="row-actions">
-                    <Link
-                      href={`/jobcards/print?card=${encodeURIComponent(r.id)}&print=1`}
-                      className="btn rowbtn"
-                    >
-                      Reprint
-                    </Link>
-                    {r.boxCount > 1 && !r.splitFrom && (
-                      <Link
-                        href={`/jobcards/print?parcel=${encodeURIComponent(r.parcelId)}&print=1`}
-                        className="btn rowbtn"
-                      >
-                        Print whole parcel
-                      </Link>
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <JobCardTable
+            rows={rows}
+            seesOrders={seesOrders}
+            isAdmin={session?.role === "admin"}
+            goneParents={goneParents}
+          />
         </>
       )}
     </div>

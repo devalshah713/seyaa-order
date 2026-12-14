@@ -62,6 +62,8 @@ import {
   sqlCreateJobCards,
   sqlFailJobCard,
   sqlGetJobCard,
+  sqlDeleteJobCards,
+  sqlJobCardNosIn,
   sqlJobCardClashes,
   sqlJobCardsForStockNos,
   sqlSaveJobCardStock,
@@ -1643,6 +1645,48 @@ export async function createJobCards(
 export async function getJobCard(id: string): Promise<JobCard | null> {
   if (await useSql()) return sqlGetJobCard(id);
   return (await readDB()).jobCards.find((c) => c.id === id) || null;
+}
+
+// --- Deleting cards (admin only) ----------------------------------------------
+//
+// Only the cards named go. Nothing else is changed: a card split from one of
+// them, or the card one of them was split from, keeps its own record and the
+// pages say "(deleted)" where the link would be. The counter is not moved
+// back, so a deleted card's number is never used again. Its stock numbers are
+// free for another card at once, because the clash check reads the cards.
+
+// The most one request may carry. The list sends bigger selections in steps.
+export const JOB_CARD_DELETE_MAX = 50;
+
+export async function deleteJobCards(
+  ids: string[]
+): Promise<{ deleted: string[]; missing: string[] }> {
+  const unique = [...new Set(ids)];
+  if (unique.length === 0) return { deleted: [], missing: [] };
+  let gone: { id: string; cardNo: string }[];
+  if (await useSql()) {
+    gone = await sqlDeleteJobCards(unique);
+  } else {
+    // One read and one write of the document, whatever the count.
+    const db = await readDB();
+    const wanted = new Set(unique);
+    gone = db.jobCards.filter((c) => wanted.has(c.id)).map((c) => ({ id: c.id, cardNo: c.cardNo }));
+    if (gone.length) {
+      db.jobCards = db.jobCards.filter((c) => !wanted.has(c.id));
+      await writeDB(db);
+    }
+  }
+  const goneIds = new Set(gone.map((c) => c.id));
+  return { deleted: gone.map((c) => c.cardNo), missing: unique.filter((id) => !goneIds.has(id)) };
+}
+
+// Which of these card numbers are still in the book. See sqlJobCardNosIn.
+export async function jobCardNosIn(cardNos: string[]): Promise<Set<string>> {
+  const unique = [...new Set(cardNos.filter(Boolean))];
+  if (unique.length === 0) return new Set();
+  if (await useSql()) return new Set(await sqlJobCardNosIn(unique));
+  const wanted = new Set(unique);
+  return new Set((await readDB()).jobCards.map((c) => c.cardNo).filter((n) => wanted.has(n)));
 }
 
 // Which of these stock numbers another open card holds. See sqlJobCardClashes.

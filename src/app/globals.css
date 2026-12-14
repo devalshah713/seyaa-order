@@ -2910,8 +2910,8 @@ table.ch-table tbody tr { cursor: default; }
 .jc-dept-failed { color: #B23A3A; background: color-mix(in srgb, #B23A3A 10%, transparent); }
 
 /* The six steps on the card's page, the same rows as the printed grid. */
-.jc-steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
-.jc-step {
+.jc-wsteps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.jc-wstep {
   border: 1px solid var(--panel-line); border-radius: 9px; padding: 10px 12px;
   background: var(--field-bg); min-width: 0;
 }
@@ -2970,12 +2970,12 @@ div.jc-sum p + p { margin-top: 2px; }
 .jc-held-list li span { color: var(--panel-muted); overflow-wrap: anywhere; }
 .jc-held-list .jc-held-at { flex-basis: 100%; font-size: 12px; }
 @media (max-width: 860px) {
-  .jc-step { padding: 10px; }
+  .jc-wstep { padding: 10px; }
   .jc-held-row { grid-template-columns: 1fr; }
   .jc-held-row .btn { min-height: 44px; }
   .jc-step-form input, .jc-step-form select { font-size: 16px; min-height: 44px; }
   .jc-count { max-width: none; }
-  .jc-step .jc-btns .btn { min-height: 48px; }
+  .jc-wstep .jc-btns .btn { min-height: 48px; }
 }
 
 /* One card's page. */
@@ -3174,3 +3174,40 @@ div.jc-sum p + p { margin-top: 2px; }
 .si-line { white-space: nowrap; }
 .si-imports { list-style: none; padding: 0; margin: 0; }
 .si-imports li { display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; align-items: center; padding: 8px 0; border-bottom: 1px solid #eee; }
+
+/* ---------- Stock Book: the admin's bulk delete ---------- */
+/* The tick box sits in a label that is the whole tap target, so a finger does
+   not have to hit the 13px box itself. */
+.sb-tick, .sb-tick-wide {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 32px; min-height: 32px; cursor: pointer;
+}
+.sb-tick-wide { justify-content: flex-start; }
+.sb-tick input, .sb-tick-wide input { width: auto; min-width: 0; margin: 0; }
+.sb-bulk-del { color: #b23; border-color: #d9a9a9; }
+.sb-bulk-result { margin-bottom: 14px; }
+.sb-bulk-result p { margin: 0 0 6px; }
+.sb-bulk-result ul { margin: 0 0 8px; padding-left: 20px; }
+@media (max-width: 860px) {
+  /* 44px is the smallest target a thumb hits reliably. */
+  .sb-tick, .sb-tick-wide, .sb-bulk-del { min-height: 44px; }
+  .sb-tick { min-width: 44px; }
+  .sb-bulk-del { flex: 1 1 100%; }
+}
+
+/* ---------- Job cards: the admin's delete ---------- */
+table.jc-table th.jc-pickcell, table.jc-table td.jc-pickcell { width: 40px; padding: 4px 6px; text-align: center; }
+table.jc-table tr.jg-on td { background: color-mix(in srgb, var(--gold) 8%, transparent); }
+.jc-delete { color: #b23; border-color: #d9a9a9; }
+.jc-bulk-done { margin-bottom: 12px; }
+@media (max-width: 860px) {
+  /* As a card, the tick box sits at the top right, beside the card number,
+     rather than taking a line of its own. */
+  .orders-table.jc-table td.jc-pickcell {
+    float: right; width: auto; padding: 0; margin: -6px -6px 0 8px;
+    border: 0; box-shadow: none; background: transparent;
+  }
+  /* A ticked card is tinted whole, edge to edge, not cell by cell. */
+  .orders-table.jc-table tr.jg-on { background: color-mix(in srgb, var(--gold) 8%, var(--panel)); }
+  .orders-table.jc-table tr.jg-on td { background: transparent; }
+}

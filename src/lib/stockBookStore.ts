@@ -423,42 +423,112 @@ function merged(before: StockEntry, patch: NewStockEntry): StockEntry {
   };
 }
 
-export async function deleteStockEntry(id: string): Promise<boolean> {
-  // The entry is read before it is removed, and not only to answer "was there
-  // one": the Stock Code stamped on its jangad lines has to be taken off, and
-  // which lines those are is recorded on the entry itself.
-  const gone = await removeEntry(id);
-  if (!gone) return false;
+// --- Deleting entries -----------------------------------------------------------
+//
+// Every delete from the Stock Book, one entry or fifty, comes through here, so
+// the single delete and the admin's bulk delete keep the same rules. The row
+// goes, and the Stock Code it stamped on its jangad lines comes off. Batched:
+// on the R2 path a delete per entry would read and write the whole book once
+// per entry, which is far past a request's 10 ms of processor time.
+//
+// An entry whose stock number is on a job card, a memo or a QC record stays,
+// with the reason. If any of those three cannot be read, nothing is deleted.
 
-  // The Stock Code stamped on the jangad lines is what keeps the piece from
-  // being offered again, so removing the entry has to take the stamp off with
-  // it — otherwise an entry made by mistake locks the piece out for good.
-  if (gone.jangadIds?.length) {
-    await stampJangadStockCode(gone.jangadIds, "", gone.stockNo).catch(() => {});
+// The most one request may carry. The page sends bigger selections in steps.
+export const BULK_DELETE_MAX = 50;
+
+export type BulkDeleteResult = {
+  deleted: string[]; // stock numbers taken out
+  kept: UndoKept[]; // stock numbers left in, and why
+  missing: string[]; // ids that were not in the book (already gone)
+};
+
+export async function deleteStockEntries(ids: string[]): Promise<BulkDeleteResult> {
+  const unique = [...new Set(ids)];
+  if (unique.length === 0) return { deleted: [], kept: [], missing: [] };
+  const sql = await useSql();
+
+  // The entries as they stand, so their stock numbers can be looked up. The
+  // R2 read refuses an unreadable document rather than calling it empty.
+  let found: StockEntry[];
+  if (sql) {
+    found = (await Promise.all(unique.map((id) => sqlGetStockEntry(id))))
+      .filter((e): e is StockEntry => !!e);
+  } else {
+    const wanted = new Set(unique);
+    found = (await readBookForImport()).entries.filter((e) => wanted.has(e.id));
   }
-  return true;
+
+  // Throws if a module cannot be read, which stops the whole request here,
+  // before anything has been removed.
+  const usedOn = await whereStockNosAreUsed(found.map((e) => e.stockNo));
+  const kept: UndoKept[] = [];
+  const go: StockEntry[] = [];
+  for (const e of found) {
+    const used = usedOn.get(stockKey(e.stockNo));
+    if (used) kept.push({ stockNo: e.stockNo, why: used });
+    else go.push(e);
+  }
+
+  let gone: StockEntry[] = [];
+  if (sql) {
+    // Said plainly if it fails part-way, because some of the rows may already
+    // be gone and the caller must not report "nothing was deleted".
+    const ok = await Promise.all(go.map((e) => sqlDeleteStockEntry(e.id))).catch((err) => {
+      throw new PartlyDeletedError(err);
+    });
+    gone = go.filter((_, i) => ok[i]);
+  } else if (go.length) {
+    // Read again just before the write, so an edit made while the other
+    // modules were asked is not thrown away, and the stamps cleared are the
+    // ones on the entry as it was when it went.
+    const fresh = await readBookForImport();
+    const wanted = new Set(go.map((e) => e.id));
+    gone = fresh.entries.filter((e) => wanted.has(e.id));
+    if (gone.length) {
+      fresh.entries = fresh.entries.filter((e) => !wanted.has(e.id));
+      await writeDB(fresh);
+    }
+  }
+
+  // The Stock Code stamped on the jangad lines is what keeps a piece from
+  // being offered again, so it comes off with the entry. Best-effort, as it
+  // always was: the entries are gone either way.
+  await clearJangadStamps(gone).catch(() => {});
+
+  const goneIds = new Set(gone.map((e) => e.id));
+  const keptIds = new Set(found.filter((e) => !go.includes(e)).map((e) => e.id));
+  return {
+    deleted: gone.map((e) => e.stockNo),
+    kept,
+    missing: unique.filter((id) => !goneIds.has(id) && !keptIds.has(id)),
+  };
 }
 
-// The entry out of whichever store holds it, handed back so the stamp it left
-// on the register can be cleared. Null when there was no such entry.
-//
-// From the database that is one row read and one row deleted. From the document
-// it is the book read once and written once, as it always was: the entry has to
-// be found in the book that is being rewritten anyway, so reading it first
-// through getStockEntry() would be reading the whole document twice.
-async function removeEntry(id: string): Promise<StockEntry | null> {
-  if (await useSql()) {
-    const gone = await sqlGetStockEntry(id);
-    if (!gone) return null;
-    return (await sqlDeleteStockEntry(id)) ? gone : null;
+// A failure after removing had begun. On R2 the document is written once, so
+// it is all or nothing there; on D1 each row is its own statement.
+export class PartlyDeletedError extends Error {
+  constructor(cause: unknown) {
+    super(
+      "The delete stopped part-way, so some of these entries may be gone. Look at the list again. " +
+        (cause instanceof Error ? cause.message : String(cause))
+    );
   }
+}
 
-  const db = await readDB();
-  const gone = db.entries.find((e) => e.id === id);
-  if (!gone) return null;
-  db.entries = db.entries.filter((e) => e.id !== id);
-  await writeDB(db);
-  return gone;
+// The Stock Code taken off the jangad lines of every entry that went, in one
+// read and one write of the register rather than one per entry. A line is only
+// cleared if it still carries that entry's own number, so a line stamped since
+// with another number (a piece entered again by hand, say) is left alone.
+async function clearJangadStamps(gone: StockEntry[]): Promise<void> {
+  const carries = new Map<string, string>(); // jangad line id -> stock number
+  for (const e of gone) for (const id of e.jangadIds || []) carries.set(id, e.stockNo);
+  if (carries.size === 0) return;
+  const rows = await getJangadRows([...carries.keys()]);
+  const wanted = rows.filter((r) => r.stockCode === carries.get(r.id));
+  if (!wanted.length) return;
+  const { updateJangadRows } = await import("./jangadStore");
+  await updateJangadRows(wanted.map((r) => ({ id: r.id, row: { ...r, stockCode: "" } })));
 }
 
 // For the nightly backup.
@@ -587,16 +657,9 @@ export async function seedFromDesign(query: string): Promise<StockSeedPiece | nu
 // Writes the stock number into the Stock Code column of every jangad line for
 // the piece — the register's own record of when it left the workshop.
 //
-// `only` clears the stamp rather than setting one: it names the number being
-// taken off, so a line already carrying a different stock number — a piece
-// entered again by hand, say — is left exactly as it is.
-async function stampJangadStockCode(
-  ids: string[],
-  stockNo: string,
-  only?: string
-): Promise<void> {
-  const rows = await getJangadRows(ids);
-  const wanted = only === undefined ? rows : rows.filter((r) => r.stockCode === only);
+// Clearing a stamp is clearJangadStamps(), with the deletes.
+async function stampJangadStockCode(ids: string[], stockNo: string): Promise<void> {
+  const wanted = await getJangadRows(ids);
   if (!wanted.length) return;
   const { updateJangadRows } = await import("./jangadStore");
   await updateJangadRows(
@@ -711,6 +774,31 @@ export async function listStockImports(): Promise<ImportSummary[]> {
   return [...by.values()].sort((a, b) => (a.at < b.at ? 1 : -1));
 }
 
+// Which of these stock numbers are on a job card, a memo or a QC record, keyed
+// by stockKey(), with the first place found as the reason. Shared by the undo
+// and by the bulk delete so the two can never disagree about what "in use"
+// means. Any of the three that cannot be read throws, and the caller stops:
+// a module that could not be read is not a module that does not mention it.
+async function whereStockNosAreUsed(stockNos: string[]): Promise<Map<string, string>> {
+  const keys = [...new Set(stockNos.map(stockKey).filter(Boolean))];
+  const usedOn = new Map<string, string>();
+  if (keys.length === 0) return usedOn;
+  const [cards, memos, qc] = await Promise.all([
+    jobCardsForStockNos(keys),
+    memosForStockNos(keys),
+    qcRowsForStockNos(keys),
+  ]);
+  for (const c of cards) if (!usedOn.has(c.key)) usedOn.set(c.key, `on job card ${c.cardNo}`);
+  for (const [key, found] of memos) {
+    if (found.length && !usedOn.has(key)) usedOn.set(key, `on memo ${found[0].memoNo}`);
+  }
+  for (const r of qc) {
+    const k = stockKey(r.stockNo);
+    if (!usedOn.has(k)) usedOn.set(k, `on QC record ${r.qcNo}`);
+  }
+  return usedOn;
+}
+
 export type UndoKept = { stockNo: string; why: string };
 export type UndoBatchResult = { removed: string[]; kept: UndoKept[]; next: string | null };
 
@@ -743,21 +831,7 @@ export async function undoImportBatch(
 
   // Where each number is used. Any module that cannot be read stops the undo
   // rather than reading as "used nowhere".
-  const keys = [...new Set(page.map((e) => stockKey(e.stockNo)))];
-  const [cards, memos, qc] = await Promise.all([
-    jobCardsForStockNos(keys),
-    memosForStockNos(keys),
-    qcRowsForStockNos(keys),
-  ]);
-  const usedOn = new Map<string, string>();
-  for (const c of cards) if (!usedOn.has(c.key)) usedOn.set(c.key, `on job card ${c.cardNo}`);
-  for (const [key, found] of memos) {
-    if (found.length && !usedOn.has(key)) usedOn.set(key, `on memo ${found[0].memoNo}`);
-  }
-  for (const r of qc) {
-    const k = stockKey(r.stockNo);
-    if (!usedOn.has(k)) usedOn.set(k, `on QC record ${r.qcNo}`);
-  }
+  const usedOn = await whereStockNosAreUsed(page.map((e) => e.stockNo));
 
   const kept: UndoKept[] = [];
   const go: string[] = [];

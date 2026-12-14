@@ -836,6 +836,33 @@ export async function sqlGetJobCard(id: string): Promise<JobCard | null> {
   return row ? parseDoc<JobCard>(row) : null;
 }
 
+// Cards taken out of the book, by an admin. Only the cards named: the counter
+// is not wound back, so their numbers are never handed out again. The ids and
+// numbers of the rows that really went come back, so a card already gone is
+// told apart from one deleted now.
+export async function sqlDeleteJobCards(ids: string[]): Promise<{ id: string; cardNo: string }[]> {
+  const { rows } = await withJobCardTable(() =>
+    sqlRun(
+      `DELETE FROM ${JOB_CARD_TABLE} WHERE id IN (SELECT value FROM json_each(?)) RETURNING id, card_no`,
+      [JSON.stringify(ids)]
+    )
+  );
+  return (rows as Record<string, unknown>[]).map((r) => ({ id: str(r.id), cardNo: str(r.card_no) }));
+}
+
+// Which of these card numbers are still in the book, so the list can mark a
+// "split from" card that has been deleted rather than name it as if it were
+// there.
+export async function sqlJobCardNosIn(cardNos: string[]): Promise<string[]> {
+  const rows = await withJobCardTable(() =>
+    sqlAll<{ card_no: string }>(
+      `SELECT card_no FROM ${JOB_CARD_TABLE} WHERE card_no IN (SELECT value FROM json_each(?))`,
+      [JSON.stringify(cardNos)]
+    )
+  );
+  return rows.map((r) => str(r.card_no));
+}
+
 // Which of these stock numbers another open card already holds.
 //
 // One query, whatever the count: the numbers go in as one JSON array and the

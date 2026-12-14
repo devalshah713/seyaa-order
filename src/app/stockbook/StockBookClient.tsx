@@ -67,6 +67,11 @@ export default function StockBookClient({
   // on a second sheet; here the row opens onto it.
   const [open, setOpen] = useState<Set<string>>(new Set());
   const [error, setError] = useState("");
+  // The admin's bulk delete: which rows are ticked, the progress line while it
+  // runs, and what happened once it has.
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [progress, setProgress] = useState("");
+  const [outcome, setOutcome] = useState<BulkOutcome | null>(null);
 
   const toggle = (id: string) =>
     setOpen((prev) => {
@@ -96,6 +101,10 @@ export default function StockBookClient({
   // a fresh page of the book, so what is held has to be replaced by it, and so
   // does the refresh after a piece has been taken out.
   useEffect(() => setRows(saved), [saved]);
+
+  // A tick on a row that a new search has hidden would be deleted unseen, so a
+  // change of search or filter starts the selection again.
+  useEffect(() => setPicked(new Set()), [q, from, to, location]);
 
   // Dates are stored as yyyy-mm-dd, which compares correctly as text.
   const shown = useMemo(() => {
@@ -127,8 +136,69 @@ export default function StockBookClient({
     return { usd, inr, cts, pcs };
   }, [valued]);
 
+  // Only the ticked rows that are on screen count, so the number on the button
+  // is always the number of rows the admin can see ticked.
+  const pickedShown = useMemo(() => shown.filter((e) => picked.has(e.id)), [shown, picked]);
+  const allShownPicked = shown.length > 0 && pickedShown.length === shown.length;
+  const busy = progress !== "";
+
+  const pick = (id: string, on: boolean) =>
+    setPicked((prev) => {
+      const next = new Set(prev);
+      if (on) next.add(id); else next.delete(id);
+      return next;
+    });
+
+  async function deleteMany() {
+    const chosen = pickedShown;
+    const n = chosen.length;
+    if (!n) return;
+    const names = chosen.slice(0, 5).map((e) => e.stockNo).join(", ");
+    const rest = n > 5 ? ` and ${plain(n - 5)} more` : "";
+    if (!window.confirm(
+      `Delete ${plain(n)} ${n === 1 ? "entry" : "entries"} from the Stock Book?\n\n` +
+      `${names}${rest}\n\n` +
+      "Any entry whose stock number is on a job card, a memo or a QC record will be kept. " +
+      "This cannot be undone."
+    )) return;
+
+    setError("");
+    setOutcome(null);
+    const done: BulkOutcome = { deleted: [], kept: [], missing: 0 };
+    const stockNoOf = new Map(chosen.map((e) => [e.id, e.stockNo]));
+    try {
+      // Fifty to a request: the server refuses more, so each request stays
+      // inside its share of processor time.
+      for (let i = 0; i < n; i += BATCH) {
+        setProgress(`Deleting ${plain(i + 1)} to ${plain(Math.min(i + BATCH, n))} of ${plain(n)}...`);
+        const ids = chosen.slice(i, i + BATCH).map((e) => e.id);
+        const res = await fetch("/api/stockbook/delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ids }),
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok) throw new Error(data?.error || "Could not delete.");
+        done.deleted.push(...data.deleted);
+        done.kept.push(...data.kept);
+        done.missing += data.missing.length;
+      }
+    } catch (err) {
+      // What was done before the failure is still reported below, so a stop
+      // half-way never reads as "nothing happened".
+      setError(err instanceof Error ? err.message : "Could not delete.");
+    } finally {
+      setProgress("");
+      setOutcome(done);
+      setPicked(new Set());
+      const goneNos = new Set(done.deleted);
+      setRows((list) => list.filter((x) => !(stockNoOf.has(x.id) && goneNos.has(x.stockNo))));
+      router.refresh();
+    }
+  }
+
   async function del(e: StockRow) {
-    if (!window.confirm(`Remove ${e.stockNo} — ${e.designNo || e.design} — from stock?`)) return;
+    if (!window.confirm(`Remove ${e.stockNo} (${e.designNo || e.design}) from stock? This cannot be undone.`)) return;
     setError("");
     try {
       const res = await fetch(`/api/stockbook/${e.id}`, { method: "DELETE" });
@@ -197,6 +267,45 @@ export default function StockBookClient({
 
       {error && <p className="save-error" style={{ marginTop: 0 }}>{error}</p>}
 
+      {outcome && (
+        <div className="notice sb-bulk-result">
+          <p>
+            {plain(outcome.deleted.length)} deleted.
+            {outcome.missing > 0 && ` ${plain(outcome.missing)} were already gone.`}
+            {outcome.kept.length > 0 && ` ${plain(outcome.kept.length)} kept:`}
+          </p>
+          {outcome.kept.length > 0 && (
+            <ul>
+              {outcome.kept.map((k, i) => <li key={i}><b>{k.stockNo}</b> {k.why}</li>)}
+            </ul>
+          )}
+          <button type="button" className="linkbtn" onClick={() => setOutcome(null)}>Close</button>
+        </div>
+      )}
+
+      {isAdmin && shown.length > 0 && (
+        <div className="jg-pick sb-bulk no-print">
+          <label className="jg-pick-all sb-tick-wide">
+            <input
+              type="checkbox"
+              checked={allShownPicked}
+              disabled={busy}
+              onChange={(ev) =>
+                setPicked(ev.target.checked ? new Set(shown.map((e) => e.id)) : new Set())}
+            />
+            <span>Select all shown</span>
+          </label>
+          <span className="jg-pick-count">
+            {progress || (pickedShown.length ? `${plain(pickedShown.length)} selected` : "")}
+          </span>
+          {pickedShown.length > 0 && (
+            <button type="button" className="btn sb-bulk-del" disabled={busy} onClick={deleteMany}>
+              Delete {plain(pickedShown.length)} {pickedShown.length === 1 ? "entry" : "entries"}
+            </button>
+          )}
+        </div>
+      )}
+
       {shown.length === 0 ? (
         <div className="empty-state">
           {/* An empty page under a filter is not an empty book, and must not
@@ -217,13 +326,14 @@ export default function StockBookClient({
             <table className="jg-table sb-table">
               <thead>
                 <tr>
+                  {isAdmin && <th className="jg-pickcol" />}
                   <th>Sr. No.</th><th>Date</th><th>Design</th><th>Design Number</th>
                   <th>Category</th><th>Location</th><th>Gold</th>
                   <th>Gross</th><th>Net</th>
                   <th>Dia Wt</th><th>Dia Pcs</th><th>Pointers</th>
                   <th>Shape</th><th>Sieve / Size</th><th>Code</th>
                   <th>Total ($)</th><th>Total (₹)</th>
-                  <th className="jg-sr" />
+                  {isAdmin && <th className="jg-sr" />}
                 </tr>
               </thead>
               <tbody>
@@ -243,7 +353,17 @@ export default function StockBookClient({
                       </button>
                     ) : label || "—";
                   return [
-                    <tr key={e.id} className={shown ? "sb-open" : undefined}>
+                    <tr key={e.id}
+                      className={[shown && "sb-open", picked.has(e.id) && "jg-on"].filter(Boolean).join(" ") || undefined}>
+                      {isAdmin && (
+                        <td className="jg-pickcol">
+                          <label className="sb-tick">
+                            <input type="checkbox" checked={picked.has(e.id)} disabled={busy}
+                              onChange={(ev) => pick(e.id, ev.target.checked)}
+                              aria-label={`Select ${e.stockNo}`} />
+                          </label>
+                        </td>
+                      )}
                       <td data-label="Sr. No.">
                         <Link href={`/stockbook/${e.id}`} className="sb-link">{e.stockNo}</Link>
                       </td>
@@ -264,17 +384,20 @@ export default function StockBookClient({
                       <td data-label="Code">{mixCell(one?.code || "")}</td>
                       <td data-label="Total ($)" className="sb-num">{money(p.total.usd)}</td>
                       <td data-label="Total (₹)" className="sb-num">{money(p.total.inr)}</td>
-                      <td className="jg-sr">
-                        <button className="del" onClick={() => del(e)}
-                          title="Remove from stock" aria-label="Remove from stock">×</button>
-                      </td>
+                      {/* Deleting is for admins only; the server refuses anyone else. */}
+                      {isAdmin && (
+                        <td className="jg-sr">
+                          <button className="del" onClick={() => del(e)}
+                            title="Remove from stock" aria-label="Remove from stock">×</button>
+                        </td>
+                      )}
                     </tr>,
                     // The breakup, as the workbook's "Multiple Dia Entry" sheet
                     // keeps it: one line per stone size with its own price, and
                     // the gold, labour and piece total ruled off below.
                     ...(mix && shown ? [
                       <tr key={`${e.id}-lines`} className="sb-breakup">
-                        <td colSpan={18}>
+                        <td colSpan={isAdmin ? 19 : 17}>
                           <div className="sb-breakup-in">
                             <h4>{e.stockNo} · {e.lines.length} diamond sizes</h4>
                             <table className="sb-sub">
@@ -357,6 +480,15 @@ export default function StockBookClient({
     </>
   );
 }
+
+// How many entries one request may carry. The server refuses more.
+const BATCH = 50;
+
+type BulkOutcome = {
+  deleted: string[];
+  kept: { stockNo: string; why: string }[];
+  missing: number;
+};
 
 // A figure as it is read out loud: 1000 is a thousand, written "1,000". The
 // locale is named rather than left to the browser, so the page the server sends
