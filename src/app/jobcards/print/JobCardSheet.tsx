@@ -6,7 +6,7 @@
 // screen, because the card has to come off the printer at 8.75 x 5.75 inches
 // to fit a 9 x 6 inch box. The rules are `.jc-*` in globals.css.
 import {
-  JOB_PRIORITIES, formatReceived, jobCardRef, type JobCard,
+  JOB_PRIORITIES, formatReceived, jobCardRef, jobCardStatus, type JobCard,
 } from "@/lib/jobCardConfig";
 
 // The six departments, in the order a box must pass through them.
@@ -16,12 +16,20 @@ function Tick({ on }: { on?: boolean }) {
   return <span className={`jc-tick${on ? " on" : ""}`}>{on ? "X" : ""}</span>;
 }
 
+// After QC, only a few cells change; the grid, the size and the page never do.
+// A card going back to the manufacturer says so beside its title, so nobody
+// mistakes it for a box to work on. A box that lost pieces at QC prints the
+// pieces it still has, with where the rest went, inside its own cell.
 export default function JobCardSheet({ card }: { card: JobCard }) {
+  const back = jobCardStatus(card) === "failed";
   return (
     <section className="jc-page">
       <div className="jc-card">
         <div className="jc-head">
-          <h2>INWARD JOB CARD</h2>
+          <h2>
+            INWARD JOB CARD
+            {back && <span className="jc-back">QC FAILED, RETURN TO MANUFACTURER</span>}
+          </h2>
           <p>
             Job card no.: <b>{card.cardNo}</b>
           </p>
@@ -45,7 +53,7 @@ export default function JobCardSheet({ card }: { card: JobCard }) {
               <th>Challan / invoice no.</th>
               <td>{card.challanNo}</td>
               <th>Box no.</th>
-              <td>{card.boxNo} of {card.boxCount}</td>
+              <td>{card.splitFrom ? "QC split" : `${card.boxNo} of ${card.boxCount}`}</td>
             </tr>
             <tr>
               <th>Priority (tick one)</th>
@@ -61,7 +69,14 @@ export default function JobCardSheet({ card }: { card: JobCard }) {
             </tr>
             <tr>
               <th className="jc-strong">PIECES IN THIS BOX</th>
-              <td className="jc-strong jc-pcs">{card.pcs}</td>
+              <td className="jc-strong jc-pcs">
+                {card.pcs}
+                {card.splitTo && (
+                  <span className="jc-pcs-note">
+                    {card.receivedPcs} received, {card.splitTo.pcs} to {card.splitTo.cardNo}
+                  </span>
+                )}
+              </td>
               <th>Counted by (sign)</th>
               <td />
             </tr>

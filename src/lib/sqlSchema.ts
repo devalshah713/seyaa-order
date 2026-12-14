@@ -27,7 +27,8 @@ import type { Party, StockEvent } from "./memoFormat";
 import type { Memo, Order } from "./memoStore";
 import type { Quotation } from "./quotationConfig";
 import type { CadRequest } from "./cadConfig";
-import { jobCardRef, type JobCard } from "./jobCardConfig";
+import { jobCardRef, jobCardStatus, type JobCard } from "./jobCardConfig";
+import { stockKey } from "./memoFormat";
 import type { JangadRow } from "./jangadConfig";
 import type { PdSheet } from "./pdStore";
 import type { Demand } from "./demandStore";
@@ -252,7 +253,61 @@ export const JOB_CARD_COLUMNS: SqlColumn<JobCard>[] = [
   { name: "entered_by", type: "TEXT", path: "$.enteredBy", get: (c) => text(c.enteredBy), blank: "" },
   { name: "created_at", type: "TEXT", path: "$.createdAt", get: (c) => text(c.createdAt), blank: "" },
   { name: "updated_at", type: "TEXT", path: "$.updatedAt", get: (c) => text(c.updatedAt), blank: "" },
+  // The three below came after the table was live. See jobCardAddedColumns().
+  //
+  // status       the list's status filter and tag.
+  // stock_keys   the card's stock numbers as stockKey() reads them, a JSON
+  //              array, so "is this piece on another open card" is one query
+  //              the database answers with json_each() and no card is read.
+  // split_from   the card number failed pieces came out of, for the list.
+  { name: "status", type: "TEXT", get: (c) => jobCardStatus(c), blank: "missing" },
+  { name: "stock_keys", type: "TEXT", get: (c) => json((c.stockNos || []).map(stockKey)), blank: "[]" },
+  { name: "split_from", type: "TEXT", get: (c) => text(c.splitFrom?.cardNo), blank: "" },
 ];
+
+// The live table was made before the three columns above existed, and
+// CREATE TABLE IF NOT EXISTS leaves a table that exists alone. So they are
+// added to it, once, the first time a statement finds one missing (see
+// withJobCardTable in memoSql.ts).
+//
+// Each default is exactly what a card already in that table is: none of them
+// has stock numbers yet, so none is anything but "missing", holds no numbers
+// and came from no split. The defaults also cover the deploy itself: a Worker
+// still running the old code writes cards without naming these columns, and
+// the database fills them in correctly.
+//
+// Written out from JOB_CARD_COLUMNS rather than by hand, so the name, type and
+// default of each can never disagree with the column a new table is made with.
+const JOB_CARD_ADDED = ["status", "stock_keys", "split_from"];
+
+export function jobCardAddedColumns(): string[] {
+  return JOB_CARD_ADDED.map((name) => {
+    const column = JOB_CARD_COLUMNS.find((c) => c.name === name)!;
+    const dflt = typeof column.blank === "string" ? `'${column.blank}'` : String(column.blank);
+    return `ALTER TABLE ${JOB_CARD_TABLE} ADD COLUMN ${name} ${column.type} NOT NULL DEFAULT ${dflt}`;
+  });
+}
+
+// Run them, one at a time. A column already there (another Worker got there
+// first, or only some were missing) is what was wanted, so that one refusal is
+// passed over; anything else is a real failure and is thrown.
+export async function addJobCardColumns(): Promise<void> {
+  for (const statement of jobCardAddedColumns()) {
+    try {
+      await sqlRun(statement);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (!/duplicate column name/i.test(message)) throw err;
+    }
+  }
+}
+
+// A statement that names a column the table has not got yet. SQLite says it
+// two ways: "no such column" when reading, "has no column named" when writing.
+export function isMissingColumn(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /no such column|has no column named/i.test(message);
+}
 
 // --- Parties -----------------------------------------------------------------
 //

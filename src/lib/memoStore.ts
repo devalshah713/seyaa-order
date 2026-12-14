@@ -60,6 +60,11 @@ import {
   sqlListCadRows,
   sqlPutCadRequest,
   sqlCreateJobCards,
+  sqlFailJobCard,
+  sqlGetJobCard,
+  sqlJobCardClashes,
+  sqlSaveJobCardStock,
+  sqlSplitJobCard,
   sqlJobCardsForPrint,
   sqlListJobCardRows,
   sqlListJobCards,
@@ -133,7 +138,8 @@ import {
 } from "./cadConfig";
 import {
   JOB_CARD_LIST_CAP, jobCardCounterKey, jobCardIdFor, jobCardNoFor, jobCardRowOf, matchesJobCard,
-  orderWhatOf,
+  orderWhatOf, canSplit, heldElsewhere, jobCardStatus, stockNosEditable,
+  type QcFailure,
   type JobCard, type JobCardFilter, type JobCardRow, type OrderRef, type ParcelInput,
 } from "./jobCardConfig";
 
@@ -1625,6 +1631,222 @@ export async function createJobCards(
   db.jobCards.push(...cards);
   await writeDB(db);
   return cards;
+}
+
+// --- One card, after it is printed --------------------------------------------
+//
+// Data entry writing the stock numbers, and QC recording what failed. Every
+// change goes in only if the card is still as it was read: in the state the
+// change needs, and at the change count (rev) read before the change was
+// worked out. Against D1 that is the WHERE of the statement that writes, so
+// it holds however many people press save at once. Against the document it is
+// checked on a fresh read just before the write, which is as strong as that
+// path's writes have ever been (HANDOVER.md, known item 6).
+
+export async function getJobCard(id: string): Promise<JobCard | null> {
+  if (await useSql()) return sqlGetJobCard(id);
+  return (await readDB()).jobCards.find((c) => c.id === id) || null;
+}
+
+// Which of these stock numbers another open card holds. See sqlJobCardClashes.
+export async function jobCardClashes(
+  keys: string[],
+  exceptId: string
+): Promise<{ key: string; cardNo: string }[]> {
+  if (await useSql()) return sqlJobCardClashes(keys, exceptId);
+  return clashesIn((await readDB()).jobCards, keys, exceptId);
+}
+
+function clashesIn(cards: JobCard[], keys: string[], exceptId: string) {
+  const wanted = new Set(keys);
+  const out: { key: string; cardNo: string }[] = [];
+  for (const c of cards) {
+    if (c.id === exceptId || jobCardStatus(c) === "failed") continue;
+    for (const n of c.stockNos || []) {
+      const k = stockKey(n);
+      if (wanted.has(k)) out.push({ key: k, cardNo: c.cardNo });
+    }
+  }
+  return out;
+}
+
+export type CardChange<T> =
+  | { ok: true; value: T }
+  | { ok: false; code: 400 | 404 | 409; error: string };
+
+export const CARD_CHANGED =
+  "Somebody else changed this card while you had it open. Nothing was saved. Open the card again and check it.";
+export const CARD_LOCKED =
+  "This card has been through QC, so its stock numbers can no longer be changed.";
+export const QC_DONE = "QC has already been recorded on this card. Nothing was changed.";
+const CARD_GONE = "This job card was not found.";
+
+// Why a change was refused, read off the card as it now stands.
+function refusal(
+  cur: JobCard | null,
+  rev: number,
+  wanted: "editable" | "ready",
+  clashes: { key: string; cardNo: string }[] = [],
+  spelt: Map<string, string> = new Map()
+): CardChange<never> {
+  if (!cur) return { ok: false, code: 404, error: CARD_GONE };
+  if (wanted === "editable" && !stockNosEditable(cur)) return { ok: false, code: 409, error: CARD_LOCKED };
+  if (wanted === "ready" && !canSplit(cur)) return { ok: false, code: 409, error: QC_DONE };
+  if ((cur.rev || 0) !== rev) return { ok: false, code: 409, error: CARD_CHANGED };
+  if (clashes.length) {
+    return {
+      ok: false, code: 400,
+      error: heldElsewhere(clashes.map((c) => ({ stockNo: spelt.get(c.key) || c.key, cardNo: c.cardNo }))),
+    };
+  }
+  return { ok: false, code: 409, error: CARD_CHANGED };
+}
+
+// The stock numbers written into a card. `read` is the card as the caller read
+// it and checked the numbers against; `stockNos` are already checked against
+// the Stock Book and spelt the way it spells them.
+export async function writeJobCardStock(
+  read: JobCard,
+  stockNos: string[],
+  by: string
+): Promise<CardChange<JobCard>> {
+  const rev = read.rev || 0;
+  const now = new Date().toISOString();
+  const next: JobCard = {
+    ...read,
+    stockNos,
+    status: "ready",
+    rev: rev + 1,
+    updatedAt: now,
+    trail: [
+      ...(read.trail || []),
+      { kind: "stock", at: now, by, count: stockNos.length, corrected: (read.stockNos || []).length > 0 },
+    ],
+  };
+  const keys = stockNos.map(stockKey);
+  const spelt = new Map(stockNos.map((n) => [stockKey(n), n]));
+
+  if (await useSql()) {
+    if (await sqlSaveJobCardStock(next, rev)) return { ok: true, value: next };
+    const cur = await sqlGetJobCard(read.id);
+    return refusal(cur, rev, "editable", cur ? await sqlJobCardClashes(keys, read.id) : [], spelt);
+  }
+
+  const db = await readDB();
+  const i = db.jobCards.findIndex((c) => c.id === read.id);
+  const cur = i >= 0 ? db.jobCards[i] : null;
+  const clashes = clashesIn(db.jobCards, keys, read.id);
+  if (!cur || !stockNosEditable(cur) || (cur.rev || 0) !== rev || clashes.length) {
+    return refusal(cur, rev, "editable", clashes, spelt);
+  }
+  db.jobCards[i] = next;
+  await writeDB(db);
+  return { ok: true, value: next };
+}
+
+// QC's result for a card. `failed` and `passed` are already checked against
+// the card as read (readSplit in jobCardConfig.ts).
+//
+// Some failed: they move to a new card, under the next number in the same
+// book, which goes back to the manufacturer; this card keeps the rest. All
+// failed: no new card, this one goes back.
+export async function qcJobCard(
+  read: JobCard,
+  failed: QcFailure[],
+  passed: string[],
+  by: string
+): Promise<CardChange<{ card: JobCard; child?: JobCard }>> {
+  const rev = read.rev || 0;
+  const now = new Date().toISOString();
+
+  if (passed.length === 0) {
+    const next: JobCard = {
+      ...read,
+      status: "failed",
+      qcFailed: failed,
+      rev: rev + 1,
+      updatedAt: now,
+      trail: [...(read.trail || []), { kind: "failed", at: now, by, failed: failed.length }],
+    };
+    if (await useSql()) {
+      if (await sqlFailJobCard(next, rev)) return { ok: true, value: { card: next } };
+      return refusal(await sqlGetJobCard(read.id), rev, "ready");
+    }
+    const db = await readDB();
+    const i = db.jobCards.findIndex((c) => c.id === read.id);
+    const cur = i >= 0 ? db.jobCards[i] : null;
+    if (!cur || !canSplit(cur) || (cur.rev || 0) !== rev) return refusal(cur, rev, "ready");
+    db.jobCards[i] = next;
+    await writeDB(db);
+    return { ok: true, value: { card: next } };
+  }
+
+  const fy = read.fy;
+  const key = jobCardCounterKey(fy);
+  // The new card carries what the box came in with, so it reads as the same
+  // parcel to the manufacturer. Its own parcel id, because it is its own box
+  // now: reprinting the parcel prints the boxes that stayed.
+  const child = (seq: number): JobCard => ({
+    id: jobCardIdFor(fy, seq),
+    cardNo: jobCardNoFor(fy, seq),
+    fy,
+    seq,
+    parcelId: randomUUID(),
+    mfg: read.mfg,
+    challanNo: read.challanNo,
+    receivedAt: read.receivedAt,
+    parcelPcs: read.parcelPcs,
+    boxNo: read.boxNo,
+    boxCount: read.boxCount,
+    priority: read.priority,
+    pcs: failed.length,
+    ...(read.orderId ? { orderId: read.orderId, orderNo: read.orderNo, orderWhat: read.orderWhat } : {}),
+    ...(read.client ? { client: read.client } : {}),
+    enteredBy: by,
+    createdAt: now,
+    updatedAt: now,
+    status: "failed",
+    stockNos: failed.map((f) => f.stockNo),
+    qcFailed: failed,
+    splitFrom: { id: read.id, cardNo: read.cardNo },
+    rev: 1,
+    trail: [{ kind: "splitFrom", at: now, by, failed: failed.length }],
+  });
+  const parent = (to: { id: string; cardNo: string }): JobCard => ({
+    ...read,
+    pcs: passed.length,
+    receivedPcs: read.pcs,
+    stockNos: passed,
+    status: "split",
+    splitTo: { ...to, pcs: failed.length },
+    rev: rev + 1,
+    updatedAt: now,
+    trail: [...(read.trail || []), { kind: "split", at: now, by, failed: failed.length, passed: passed.length }],
+  });
+
+  if (await useSql()) {
+    // Built with serial 0 and a blank link; the database puts in the number
+    // and writes the link from it.
+    const done = await sqlSplitJobCard(parent({ id: "", cardNo: "" }), child(0), rev, key, {
+      id: numberTemplate((seq) => jobCardIdFor(fy, seq)),
+      no: numberTemplate((seq) => jobCardNoFor(fy, seq)),
+    });
+    if (done) return { ok: true, value: { card: done.parent, child: done.child } };
+    return refusal(await sqlGetJobCard(read.id), rev, "ready");
+  }
+
+  const db = await readDB();
+  const i = db.jobCards.findIndex((c) => c.id === read.id);
+  const cur = i >= 0 ? db.jobCards[i] : null;
+  if (!cur || !canSplit(cur) || (cur.rev || 0) !== rev) return refusal(cur, rev, "ready");
+  const seq = (db.counters[key] || 0) + 1;
+  db.counters[key] = seq;
+  const made = child(seq);
+  const kept = parent({ id: made.id, cardNo: made.cardNo });
+  db.jobCards[i] = kept;
+  db.jobCards.push(made);
+  await writeDB(db);
+  return { ok: true, value: { card: kept, child: made } };
 }
 
 export async function listEvents(): Promise<StockEvent[]> {

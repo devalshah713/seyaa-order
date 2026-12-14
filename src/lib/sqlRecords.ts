@@ -234,7 +234,8 @@ function insertWithNumberCall<T>(
   fields: NumberFields,
   counterTable: string,
   counterKey: string,
-  span?: SpanTake
+  span?: SpanTake,
+  guard?: SqlGuard
 ) {
   const names = columnNames(columns);
   const params: unknown[] = [];
@@ -287,11 +288,13 @@ WHERE c.counter_key = ? AND d.counter_key = ?`
     : `FROM ${counterTable} c WHERE c.counter_key = ?`;
   params.push(counterKey);
   if (span) params.push(span.counters.key);
+  const guarded = guard ? `\nAND ${guard.sql}` : "";
+  if (guard) params.push(...guard.params);
 
   return {
     query: `INSERT INTO ${table} (${names.join(", ")})
 SELECT ${picks.join(", ")}
-${from}
+${from}${guarded}
 RETURNING doc`,
     params,
   };
@@ -390,6 +393,45 @@ ON CONFLICT(counter_key) DO UPDATE SET value = value + 1`,
     }
     return JSON.parse(doc) as T;
   });
+}
+
+// A condition a numbered write depends on, as SQL that is true or false
+// (normally EXISTS (...)) and its values.
+export type SqlGuard = { sql: string; params: unknown[] };
+
+// The two statements that take one number and write one record under it, for
+// a caller that has to put them in a batch of its own, beside a change to
+// another row that must happen in the same transaction or not at all.
+//
+// Both are conditional on `guard`. When it is false neither does anything: the
+// counter is not raised, so no number is used up, and the insert returns no
+// row, which is how the caller knows it was refused. Asked inside the
+// transaction, so two requests racing for the same condition are run one after
+// the other and only the first finds it true.
+//
+// The job card QC split is the user: the failed pieces' new card is written
+// only if the card they came out of is still unsplit, as the same transaction
+// marks it split.
+export function guardedNumberCalls<T>(
+  table: string,
+  columns: SqlColumn<T>[],
+  record: T,
+  counters: { table: string; key: string },
+  templates: { id: string; no: string },
+  fields: NumberFields,
+  guard: SqlGuard
+): { query: string; params: unknown[] }[] {
+  return [
+    {
+      // The WHERE also keeps SQLite from reading ON CONFLICT's DO as an alias.
+      query: `INSERT INTO ${counters.table} (counter_key, value) SELECT ?, 1 WHERE ${guard.sql}
+ON CONFLICT(counter_key) DO UPDATE SET value = value + 1`,
+      params: [counters.key, ...guard.params],
+    },
+    insertWithNumberCall(
+      table, columns, record, templates, fields, counters.table, counters.key, undefined, guard
+    ),
+  ];
 }
 
 // --- Counters and flags ------------------------------------------------------

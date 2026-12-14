@@ -2894,6 +2894,80 @@ table.ch-table tbody tr { cursor: default; }
   .jc-table .rowbtn { display: flex; align-items: center; justify-content: center; }
 }
 
+/* Where a card stands, as a tag on the list and on the card's own page. */
+.jc-state {
+  display: inline-block; font-weight: 700; font-size: 12.5px; white-space: nowrap;
+  padding: 2px 8px; border-radius: 999px; border: 1px solid currentColor;
+}
+.jc-state-missing { color: #B23A3A; }
+.jc-state-ready { color: #3C8A52; }
+.jc-state-split { color: #8A5B06; }
+.jc-state-failed { color: #B23A3A; background: color-mix(in srgb, #B23A3A 10%, transparent); }
+
+/* One card's page. */
+.jc-one { max-width: 760px; }
+.jc-state-line { margin: -10px 0 14px; }
+.jc-facts {
+  background: var(--panel); border: 1px solid var(--panel-line); border-radius: 10px;
+  padding: 14px 16px; margin-bottom: 14px;
+}
+.jc-facts h2 { font-size: 17px; }
+/* Inside a fact's value, so it must not take the label look .ord-row span has. */
+.ord-row .jc-sub {
+  font-size: inherit; font-weight: 400; color: var(--panel-muted);
+  text-transform: none; letter-spacing: 0;
+}
+.jc-btns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.jc-top-btns { margin: 0 0 14px; }
+.jc-done {
+  border: 1px solid #3C8A52; border-left: 3px solid #3C8A52; border-radius: 10px;
+  background: color-mix(in srgb, #3C8A52 8%, transparent); padding: 12px 14px; margin-bottom: 14px;
+}
+.jc-done p { margin: 0 0 6px; }
+.jc-missing { color: #B23A3A; font-weight: 700; margin: 0 0 8px; }
+.jc-stock-box {
+  font-family: var(--mono, ui-monospace, monospace); text-transform: uppercase;
+  letter-spacing: .5px; min-height: 140px;
+}
+.jc-sum.idle { background: var(--field-bg); color: var(--panel-muted); }
+.jc-work .jc-sum { margin-bottom: 8px; }
+.jc-nos {
+  list-style: none; margin: 0 0 6px; padding: 0;
+  display: flex; flex-wrap: wrap; gap: 6px;
+}
+.jc-nos li {
+  padding: 4px 9px; border-radius: 7px; border: 1px solid var(--field-line);
+  background: var(--field-bg); font-weight: 600; letter-spacing: .3px;
+}
+.jc-nos.jc-nos-why { flex-direction: column; flex-wrap: nowrap; }
+.jc-nos-why li { display: flex; gap: 10px; flex-wrap: wrap; }
+.jc-nos-why li span { font-weight: 400; color: var(--panel-muted); overflow-wrap: anywhere; }
+.jc-qc { list-style: none; margin: 0 0 10px; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.jc-qc li {
+  border: 1px solid var(--field-line); border-radius: 9px; background: var(--field-bg);
+  padding: 0 10px;
+}
+.jc-qc li.on { border-color: #B23A3A; }
+.jc-qc-tick {
+  display: flex; align-items: center; gap: 10px; min-height: 44px; cursor: pointer;
+  font-weight: 600; letter-spacing: .3px;
+}
+.jc-qc-tick input { width: 20px; height: 20px; margin: 0; flex: none; }
+.jc-qc-why { margin: 0 0 10px; }
+.jc-trail { list-style: none; margin: 0; padding: 0; }
+.jc-trail li { padding: 7px 0; border-bottom: 1px solid var(--panel-line); }
+.jc-trail li:last-child { border-bottom: 0; }
+.jc-trail li span { display: block; font-size: 12px; color: var(--panel-muted); }
+@media (max-width: 860px) {
+  .jc-facts { padding: 12px 13px; }
+  .jc-facts .ord-row { grid-template-columns: 1fr; gap: 2px; }
+  .jc-btns .btn { flex: 1 1 100%; min-height: 48px; }
+  .jc-facts .ord-row a, .jc-one .notice a, .jc-trail a {
+    display: inline-flex; align-items: center; min-height: 44px;
+  }
+  .jc-qc-why { font-size: 16px; min-height: 44px; }
+}
+
 /* The card. On screen it sits on an A4 sheet turned sideways, the way the
    other printouts sit on the desk; at phone width the sheet scrolls inside
    its own strip rather than being squeezed. */
@@ -2929,6 +3003,16 @@ table.ch-table tbody tr { cursor: default; }
    stands out: bold, larger, and boxed heavier than the rest of the grid. */
 .jc-details .jc-strong { border-width: 2pt; }
 .jc-details td.jc-pcs { font-weight: 700; font-size: 12pt; }
+/* A box that lost pieces at QC: where they went, small, on the same line as
+   the count, so the row and the card keep their size. */
+.jc-pcs-note { margin-left: 0.12in; font-size: 7pt; font-weight: 400; white-space: nowrap; }
+/* A card going back to the manufacturer. Boxed beside the title, inside the
+   header's own height. */
+.jc-back {
+  display: inline-block; margin-left: 0.14in; padding: 0.015in 0.06in;
+  border: 1.5pt solid #000; font-size: 9pt; font-weight: 700; vertical-align: 0.02in;
+  line-height: 1.1;
+}
 .jc-pris span { margin-right: 0.12in; white-space: nowrap; }
 .jc-tick {
   display: inline-block; box-sizing: border-box; width: 0.12in; height: 0.12in;

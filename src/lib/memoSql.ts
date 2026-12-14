@@ -24,9 +24,10 @@
 // to memos: which columns, which counters, and the queries the memo screens
 // ask.
 import "server-only";
-import { isMissingTable, sqlAll, sqlFirst, sqlRun } from "./sql";
+import { isMissingTable, sqlAll, sqlBatch, sqlFirst, sqlRun } from "./sql";
 import {
   contains,
+  guardedNumberCalls,
   insertRows,
   keyChunks,
   numberTemplate,
@@ -57,14 +58,16 @@ import {
   PARTY_TABLE,
   QUOTATION_COLUMNS,
   QUOTATION_TABLE,
+  addJobCardColumns,
   applyMemoSchema,
+  isMissingColumn,
 } from "./sqlSchema";
-import type { Party, StockEvent } from "./memoFormat";
+import { stockKey, type Party, type StockEvent } from "./memoFormat";
 import type { Memo, MemoItem, GoldItem, Order } from "./memoStore";
 import type { Quotation } from "./quotationConfig";
 import { isCadStatus, type CadRequest, type CadRow } from "./cadConfig";
 import {
-  JOB_CARD_LIST_CAP, isJobPriority,
+  JOB_CARD_LIST_CAP, isJobCardStatus, isJobPriority,
   type JobCard, type JobCardFilter, type JobCardRow, type OrderRef,
 } from "./jobCardConfig";
 
@@ -663,21 +666,38 @@ export async function sqlDeleteCadRequest(id: string): Promise<boolean> {
 //
 // The table is younger than every database that is already live, so it mends
 // itself exactly as the CAD table does, with its own flag for the same reason.
+//
+// The table can also be older than its columns: status, stock_keys and
+// split_from came after it was live. A statement that finds one missing adds
+// them (addJobCardColumns) and is tried again. Both mends can be needed in
+// turn, on a database whose table is missing and then, once made, fine; or
+// whose table is there but old. Each is tried once per Worker at most, so a
+// fault they do not cure is reported rather than retried for ever.
 let jobCardSchemaMended = false;
+let jobCardColumnsMended = false;
 
 async function withJobCardTable<T>(work: () => Promise<T>): Promise<T> {
-  try {
-    return await work();
-  } catch (err) {
-    if (jobCardSchemaMended || !isMissingTable(err)) throw err;
-    await applyMemoSchema();
-    jobCardSchemaMended = true;
-    return work();
+  for (;;) {
+    try {
+      return await work();
+    } catch (err) {
+      if (!jobCardSchemaMended && isMissingTable(err)) {
+        await applyMemoSchema();
+        jobCardSchemaMended = true;
+        continue;
+      }
+      if (!jobCardColumnsMended && isMissingColumn(err)) {
+        await addJobCardColumns();
+        jobCardColumnsMended = true;
+        continue;
+      }
+      throw err;
+    }
   }
 }
 
 const JOB_CARD_ROW_COLUMNS = `id, card_no, parcel_id, mfg, challan_no, received_at, parcel_pcs,
-       box_no, box_count, priority, pcs, ref, order_id, entered_by, created_at`;
+       box_no, box_count, priority, pcs, ref, order_id, entered_by, created_at, status, split_from`;
 
 function toJobCardRow(row: Record<string, unknown>): JobCardRow {
   return {
@@ -696,6 +716,8 @@ function toJobCardRow(row: Record<string, unknown>): JobCardRow {
     orderId: str(row.order_id),
     enteredBy: str(row.entered_by),
     createdAt: str(row.created_at),
+    status: isJobCardStatus(row.status) ? row.status : "missing",
+    splitFrom: str(row.split_from),
   };
 }
 
@@ -708,6 +730,10 @@ export async function sqlListJobCardRows(f: JobCardFilter): Promise<JobCardRow[]
   if (f.priority) {
     where.push("priority = ?");
     params.push(f.priority);
+  }
+  if (f.status) {
+    where.push("status = ?");
+    params.push(f.status);
   }
   if (f.date) {
     where.push("received_at LIKE ?");
@@ -772,6 +798,134 @@ export async function sqlCreateJobCards(
       seq: { column: "seq", path: "$.seq" },
     }
   ));
+}
+
+// One card whole, for its own page and for every change made to it.
+export async function sqlGetJobCard(id: string): Promise<JobCard | null> {
+  const row = await withJobCardTable(() =>
+    sqlFirst<{ doc: string }>(`SELECT doc FROM ${JOB_CARD_TABLE} WHERE id = ?`, [id])
+  );
+  return row ? parseDoc<JobCard>(row) : null;
+}
+
+// Which of these stock numbers another open card already holds.
+//
+// One query, whatever the count: the numbers go in as one JSON array and the
+// database looks through every card's stock_keys itself, so no card is read
+// and the Worker only handles the clashes, if any. A failed card is left out
+// on purpose: its pieces have gone back to the manufacturer and will come back
+// on a card of their own.
+const OPEN_CARD_CLASH = `SELECT c.card_no AS card_no, k.value AS stock_key
+FROM ${JOB_CARD_TABLE} c, json_each(c.stock_keys) k
+WHERE c.id <> ? AND c.status <> 'failed' AND k.value IN (SELECT value FROM json_each(?))`;
+
+export async function sqlJobCardClashes(
+  keys: string[],
+  exceptId: string
+): Promise<{ key: string; cardNo: string }[]> {
+  if (keys.length === 0) return [];
+  const rows = await withJobCardTable(() =>
+    sqlAll<{ card_no: string; stock_key: string }>(
+      `${OPEN_CARD_CLASH} ORDER BY c.card_no`,
+      [exceptId, JSON.stringify(keys)]
+    )
+  );
+  return rows.map((r) => ({ key: str(r.stock_key), cardNo: str(r.card_no) }));
+}
+
+// Every column of a card set from the record, as an UPDATE of that one row
+// rather than a replace, so the WHERE can say what must still be true of the
+// row for the change to go in.
+function updateJobCardCall(card: JobCard, where: string, whereParams: unknown[], doc?: { sql: string; params: unknown[] }) {
+  const columns = JOB_CARD_COLUMNS.filter((c) => !c.primaryKey);
+  const sets = columns.map((c) => `${c.name} = ?`);
+  const params: unknown[] = columns.map((c) => c.get(card));
+  if (doc) {
+    sets.push(`doc = ${doc.sql}`);
+    params.push(...doc.params);
+  } else {
+    sets.push("doc = ?");
+    params.push(JSON.stringify(card));
+  }
+  params.push(card.id, ...whereParams);
+  return {
+    query: `UPDATE ${JOB_CARD_TABLE} SET ${sets.join(", ")}
+WHERE id = ? AND ${where}
+RETURNING doc`,
+    params,
+  };
+}
+
+// "Still as the person last saw it": the state it must be in, and the change
+// count read before this change was worked out. Anything else means somebody
+// else changed the card in between, and this change is refused.
+const AT_REV = "COALESCE(json_extract(doc, '$.rev'), 0) = ?";
+
+// The stock numbers written into a card, if it is still open to them and no
+// other open card has taken one of them meanwhile. Both asked in the same
+// statement that writes, so two cards saved at the same moment with the same
+// number cannot both get it. False when refused; the caller works out why.
+export async function sqlSaveJobCardStock(card: JobCard, rev: number): Promise<boolean> {
+  const keys = (card.stockNos || []).map(stockKey);
+  const call = updateJobCardCall(
+    card,
+    `status IN ('missing', 'ready') AND ${AT_REV}
+AND NOT EXISTS (${OPEN_CARD_CLASH})`,
+    [rev, card.id, JSON.stringify(keys)]
+  );
+  // The row the statement wrote comes back, or none when it was refused.
+  const { rows } = await withJobCardTable(() => sqlRun(call.query, call.params));
+  return rows.length > 0;
+}
+
+// Every piece failed: the card itself goes back. Only from "ready", and only
+// as the person saw it.
+export async function sqlFailJobCard(card: JobCard, rev: number): Promise<boolean> {
+  const call = updateJobCardCall(card, `status = 'ready' AND ${AT_REV}`, [rev]);
+  const { rows } = await withJobCardTable(() => sqlRun(call.query, call.params));
+  return rows.length > 0;
+}
+
+// Some pieces failed: a new card for them under the next number in the book,
+// and the original keeps the rest, in one transaction.
+//
+// Every statement is conditional on the original being "ready" at the change
+// count read before the split was worked out. The first split to arrive finds
+// that true and makes the new card; a second, run after it, finds the card
+// already split, so its counter raise, its insert and its update all do
+// nothing. No number is used up by a refusal, and there is never a second new
+// card. The original's link to the new card is written from the counter the
+// same transaction has just raised, so it cannot name any other number.
+export async function sqlSplitJobCard(
+  parent: JobCard,
+  child: JobCard,
+  rev: number,
+  counterKey: string,
+  templates: { id: string; no: string }
+): Promise<{ parent: JobCard; child: JobCard } | null> {
+  const guard = {
+    sql: `EXISTS (SELECT 1 FROM ${JOB_CARD_TABLE} p WHERE p.id = ? AND p.status = 'ready'
+AND COALESCE(json_extract(p.doc, '$.rev'), 0) = ?)`,
+    params: [parent.id, rev],
+  };
+  const counters = MEMO_COUNTERS(counterKey);
+  const issued = `(SELECT value FROM ${counters.table} WHERE counter_key = ?)`;
+  const calls = [
+    ...guardedNumberCalls(JOB_CARD_TABLE, JOB_CARD_COLUMNS, child, counters, templates, {
+      id: { column: "id", path: "$.id" },
+      no: { column: "card_no", path: "$.cardNo" },
+      seq: { column: "seq", path: "$.seq" },
+    }, guard),
+    updateJobCardCall(parent, `status = 'ready' AND ${AT_REV}`, [rev], {
+      sql: `json_set(json_set(?, '$.splitTo.id', printf(?, ${issued})), '$.splitTo.cardNo', printf(?, ${issued}))`,
+      params: [JSON.stringify(parent), templates.id, counterKey, templates.no, counterKey],
+    }),
+  ];
+  const results = await withJobCardTable(() => sqlBatch<{ doc: string }>(calls));
+  const childDoc = results[1]?.results?.[0]?.doc;
+  const parentDoc = results[2]?.results?.[0]?.doc;
+  if (!childDoc || !parentDoc) return null;
+  return { parent: JSON.parse(parentDoc) as JobCard, child: JSON.parse(childDoc) as JobCard };
 }
 
 // --- Orders, for the job card picker -----------------------------------------

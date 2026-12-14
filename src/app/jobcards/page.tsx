@@ -1,8 +1,8 @@
 import Link from "next/link";
 import { listJobCardRows } from "@/lib/memoStore";
 import {
-  JOB_CARD_LIST_CAP, JOB_PRIORITIES, formatReceived, priorityLabel, readJobCardFilter,
-  type JobCardRow,
+  JOB_CARD_LIST_CAP, JOB_CARD_STATUSES, JOB_PRIORITIES, formatReceived, priorityLabel,
+  readJobCardFilter, statusLabel, type JobCardRow,
 } from "@/lib/jobCardConfig";
 import { currentSession } from "@/lib/currentUser";
 import { canUseModule } from "@/lib/access";
@@ -17,7 +17,7 @@ export const dynamic = "force-dynamic";
 // list's own columns. The search is a plain form, so it works the same on a
 // phone with a weak signal as on the office PC.
 export default async function JobCardsPage(props: {
-  searchParams: Promise<{ q?: string; date?: string; priority?: string }>;
+  searchParams: Promise<{ q?: string; date?: string; priority?: string; status?: string }>;
 }) {
   // Read first and unconditionally, so this page is always rendered per
   // request. See currentSession().
@@ -26,7 +26,7 @@ export default async function JobCardsPage(props: {
   // everyone else reads its number.
   const seesOrders = !!session && canUseModule(session, "orders");
   const filter = readJobCardFilter(await props.searchParams);
-  const narrowed = !!(filter.q || filter.date || filter.priority);
+  const narrowed = !!(filter.q || filter.date || filter.priority || filter.status);
 
   // A store that cannot be read says so; it is never shown as an empty book.
   let rows: JobCardRow[] = [];
@@ -64,6 +64,15 @@ export default async function JobCardsPage(props: {
             ))}
           </select>
         </label>
+        <label className="field" htmlFor="jc-status">
+          <span>Status</span>
+          <select id="jc-status" name="status" defaultValue={filter.status}>
+            <option value="">All</option>
+            {JOB_CARD_STATUSES.map((s) => (
+              <option key={s.value} value={s.value}>{s.label}</option>
+            ))}
+          </select>
+        </label>
         <div className="jc-filter-btns">
           <button type="submit" className="btn btn-primary">Search</button>
           {narrowed && <Link href="/jobcards" className="btn">Show all</Link>}
@@ -88,7 +97,7 @@ export default async function JobCardsPage(props: {
           <table className="history orders-table jc-table">
             <thead>
               <tr>
-                <th>Job card</th><th>Parcel</th><th>Received</th>
+                <th>Job card</th><th>Status</th><th>Parcel</th><th>Received</th>
                 <th>Priority</th><th>Pieces</th><th>Client / order</th><th></th>
               </tr>
             </thead>
@@ -96,8 +105,13 @@ export default async function JobCardsPage(props: {
               {rows.map((r) => (
                 <tr key={r.id}>
                   <td className="memono">
-                    <Link href={`/jobcards/print?card=${encodeURIComponent(r.id)}`}>{r.cardNo}</Link>
-                    <div className="ev-meta">Box {r.boxNo} of {r.boxCount}</div>
+                    <Link href={`/jobcards/${encodeURIComponent(r.id)}`}>{r.cardNo}</Link>
+                    <div className="ev-meta">
+                      {r.splitFrom ? `QC split from ${r.splitFrom}` : `Box ${r.boxNo} of ${r.boxCount}`}
+                    </div>
+                  </td>
+                  <td data-label="Status">
+                    <span className={`jc-state jc-state-${r.status}`}>{statusLabel(r.status)}</span>
                   </td>
                   <td>
                     <strong>{r.mfg}</strong>
@@ -124,7 +138,7 @@ export default async function JobCardsPage(props: {
                     >
                       Reprint
                     </Link>
-                    {r.boxCount > 1 && (
+                    {r.boxCount > 1 && !r.splitFrom && (
                       <Link
                         href={`/jobcards/print?parcel=${encodeURIComponent(r.parcelId)}&print=1`}
                         className="btn rowbtn"

@@ -21,7 +21,7 @@
 // Pure on purpose: no store, no session, no "server-only". The form and the
 // route read the same rules from here, so the screen and the server cannot
 // disagree about what is allowed.
-import { pad } from "./memoFormat";
+import { pad, parseStockList, stockKey } from "./memoFormat";
 
 // --- Numbering ---------------------------------------------------------------
 
@@ -94,13 +94,202 @@ export type JobCard = {
   enteredBy: string;
   createdAt: string; // ISO
   updatedAt: string; // ISO
+
+  // --- After data entry, and QC. All absent on a card nobody has touched
+  // since it was printed, which reads as "Stock numbers missing".
+
+  // Where the card stands. Absent on cards written before this existed; read
+  // it through jobCardStatus(), never directly.
+  status?: JobCardStatus;
+  // One per piece in the box, spelt as the Stock Book spells them.
+  stockNos?: string[];
+  // Moves by one on every change, so a change made from a page that was
+  // opened before somebody else's change can be refused instead of undoing it.
+  rev?: number;
+  // QC: the pieces that failed, each with why. On the card that went back to
+  // the manufacturer, whether it was split off or failed whole.
+  qcFailed?: QcFailure[];
+  // On the box that kept its passed pieces: how many it held before QC, and
+  // the card the failed ones moved to.
+  receivedPcs?: number;
+  splitTo?: { id: string; cardNo: string; pcs: number };
+  // On the card made for the failed pieces: the box they came out of.
+  splitFrom?: { id: string; cardNo: string };
+  // Who did what after the card was made. Making it is enteredBy/createdAt.
+  trail?: JobCardEvent[];
 };
 
+// --- Where a card stands -----------------------------------------------------
+//
+// missing  printed, but data entry has not written the stock numbers yet
+// ready    every piece has its stock number
+// split    QC failed some pieces; they moved to a card of their own
+// failed   going back to the manufacturer: the card made for failed pieces,
+//          or a box where every piece failed
+//
+// A failed card does not hold its stock numbers. Those pieces come back from
+// the manufacturer later as a new parcel with a new card, and that card must
+// be able to take the same numbers.
+export type JobCardStatus = "missing" | "ready" | "split" | "failed";
+
+export const JOB_CARD_STATUSES: { value: JobCardStatus; label: string }[] = [
+  { value: "missing", label: "Stock numbers missing" },
+  { value: "ready", label: "Ready" },
+  { value: "split", label: "QC split" },
+  { value: "failed", label: "QC failed, back to manufacturer" },
+];
+
+export function isJobCardStatus(v: unknown): v is JobCardStatus {
+  return typeof v === "string" && JOB_CARD_STATUSES.some((s) => s.value === v);
+}
+
+export function statusLabel(v: string | undefined): string {
+  return JOB_CARD_STATUSES.find((s) => s.value === v)?.label || "";
+}
+
+export function jobCardStatus(c: Pick<JobCard, "status" | "stockNos">): JobCardStatus {
+  if (isJobCardStatus(c.status)) return c.status;
+  return c.stockNos && c.stockNos.length > 0 ? "ready" : "missing";
+}
+
+// Corrections are allowed until QC has acted on the numbers. After that the
+// numbers are what QC ticked, and changing them would change what was sent
+// back.
+export function stockNosEditable(c: Pick<JobCard, "status" | "stockNos">): boolean {
+  const s = jobCardStatus(c);
+  return s === "missing" || s === "ready";
+}
+
+export function canSplit(c: Pick<JobCard, "status" | "stockNos">): boolean {
+  return jobCardStatus(c) === "ready";
+}
+
+export type QcFailure = { stockNo: string; reason: string };
+
+export type JobCardEvent = { at: string; by: string } & (
+  | { kind: "stock"; count: number; corrected: boolean }
+  | { kind: "split"; failed: number; passed: number }
+  | { kind: "failed"; failed: number }
+  | { kind: "splitFrom"; failed: number }
+);
+
 // What the card prints in its "Client / order ref." box, and what the list
-// shows and searches.
-export function jobCardRef(c: Pick<JobCard, "orderNo" | "orderWhat" | "client">): string {
-  if (c.orderNo) return c.orderWhat ? `${c.orderNo} · ${c.orderWhat}` : c.orderNo;
-  return (c.client || "").trim();
+// shows and searches. A card made for failed pieces says where they came from
+// first, because that is what the manufacturer's man needs to read.
+export function jobCardRef(
+  c: Pick<JobCard, "orderNo" | "orderWhat" | "client"> & { splitFrom?: { cardNo: string } }
+): string {
+  const own = c.orderNo
+    ? c.orderWhat ? `${c.orderNo} · ${c.orderWhat}` : c.orderNo
+    : (c.client || "").trim();
+  if (!c.splitFrom?.cardNo) return own;
+  return own ? `From ${c.splitFrom.cardNo} · ${own}` : `From ${c.splitFrom.cardNo}`;
+}
+
+// --- Stock numbers -----------------------------------------------------------
+//
+// What data entry writes, read the way memos read a pasted list: any mix of
+// lines, commas and spaces, compared without case or punctuation (stockKey).
+// Unlike a memo, a number written twice is a mistake to point at rather than
+// to fold away, because the count has to match the box exactly.
+export type StockNoRead =
+  | { ok: true; nos: { asked: string; key: string }[] }
+  | { ok: false; error: string; written: number };
+
+const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+
+export function readStockNos(raw: unknown, pcs: number): StockNoRead {
+  const text = typeof raw === "string" ? raw.slice(0, 20000) : "";
+  // Split the same way parseStockList() does, but one entry per piece written,
+  // so a repeat is still there to be found.
+  const written = text
+    .split(/[\s,;]+/)
+    .flatMap((piece) => parseStockList(piece));
+  if (written.length === 0) {
+    return { ok: false, error: "Write the stock numbers, one for each piece in the box.", written: 0 };
+  }
+
+  const seen = new Set<string>();
+  const twice: string[] = [];
+  for (const n of written) {
+    if (seen.has(n.key) && !twice.includes(n.asked)) twice.push(n.asked);
+    seen.add(n.key);
+  }
+  if (twice.length) {
+    return {
+      ok: false,
+      error: `Written twice: ${twice.join(", ")}. Each number goes in once.`,
+      written: written.length,
+    };
+  }
+
+  if (written.length < pcs) {
+    return {
+      ok: false,
+      error: `The box has ${pcs} pieces but ${written.length} numbers are written. ${plural(pcs - written.length, "number is", "numbers are")} missing.`,
+      written: written.length,
+    };
+  }
+  if (written.length > pcs) {
+    return {
+      ok: false,
+      error: `The box has ${pcs} pieces but ${written.length} numbers are written. That is ${plural(written.length - pcs, "number", "numbers")} too many.`,
+      written: written.length,
+    };
+  }
+  return { ok: true, nos: written };
+}
+
+// The Stock Book's answer, said plainly. Every missing number is named, so
+// nobody has to find them one save at a time.
+export function notInStockBook(missing: string[]): string {
+  return missing.length === 1
+    ? `${missing[0]} is not in the Stock Book. Check the number, or take the piece into the Stock Book first.`
+    : `These are not in the Stock Book: ${missing.join(", ")}. Check the numbers, or take the pieces into the Stock Book first.`;
+}
+
+// Numbers another open card already holds, named with that card.
+export function heldElsewhere(clashes: { stockNo: string; cardNo: string }[]): string {
+  const byCard = new Map<string, string[]>();
+  for (const c of clashes) byCard.set(c.cardNo, [...(byCard.get(c.cardNo) || []), c.stockNo]);
+  const parts = [...byCard].map(([card, nos]) => `${nos.join(", ")} ${nos.length === 1 ? "is" : "are"} on ${card}`);
+  return `${parts.join(". ")}. A piece can be on one open job card only.`;
+}
+
+// --- QC ----------------------------------------------------------------------
+
+export const MAX_REASON = 80;
+
+export type SplitRead =
+  | { ok: true; failed: QcFailure[]; passed: string[] }
+  | { ok: false; error: string };
+
+// The pieces QC ticked as failed, each with its reason, checked against the
+// numbers on the card as it stands. `failed` is what was sent: a list of
+// { stockNo, reason }.
+export function readSplit(failedRaw: unknown, cardNos: string[]): SplitRead {
+  const raw = Array.isArray(failedRaw) ? failedRaw : [];
+  if (raw.length === 0) return { ok: false, error: "Tick the pieces that failed QC." };
+  const onCard = new Map(cardNos.map((n) => [stockKey(n), n]));
+  const failed: QcFailure[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    const o = (item && typeof item === "object" ? item : {}) as Record<string, unknown>;
+    const asked = typeof o.stockNo === "string" ? o.stockNo.trim() : "";
+    const key = stockKey(asked);
+    const no = onCard.get(key);
+    if (!no) return { ok: false, error: `${asked || "A ticked piece"} is not on this card.` };
+    if (seen.has(key)) return { ok: false, error: `${no} is ticked twice.` };
+    seen.add(key);
+    const reason = typeof o.reason === "string" ? o.reason.trim() : "";
+    if (!reason) return { ok: false, error: `Write why ${no} failed.` };
+    if (reason.length > MAX_REASON) {
+      return { ok: false, error: `The reason for ${no} is too long. Keep it under ${MAX_REASON} letters.` };
+    }
+    failed.push({ stockNo: no, reason });
+  }
+  const passed = cardNos.filter((n) => !seen.has(stockKey(n)));
+  return { ok: true, failed, passed };
 }
 
 // --- The list ----------------------------------------------------------------
@@ -111,7 +300,12 @@ export type JobCardRow = Pick<
   JobCard,
   | "id" | "cardNo" | "parcelId" | "mfg" | "challanNo" | "receivedAt" | "parcelPcs"
   | "boxNo" | "boxCount" | "priority" | "pcs" | "orderId" | "enteredBy" | "createdAt"
-> & { ref: string };
+> & {
+  ref: string;
+  status: JobCardStatus;
+  // The card number the failed pieces came out of, or blank.
+  splitFrom: string;
+};
 
 export function jobCardRowOf(c: JobCard): JobCardRow {
   return {
@@ -130,31 +324,37 @@ export function jobCardRowOf(c: JobCard): JobCardRow {
     enteredBy: c.enteredBy,
     createdAt: c.createdAt,
     ref: jobCardRef(c),
+    status: jobCardStatus(c),
+    splitFrom: c.splitFrom?.cardNo || "",
   };
 }
 
 // What the list is narrowed by. Text is matched against the card number, the
 // manufacturer and the challan number; the date is the day it was received.
-export type JobCardFilter = { q: string; date: string; priority: JobPriority | "" };
+export type JobCardFilter = {
+  q: string; date: string; priority: JobPriority | ""; status?: JobCardStatus | "";
+};
 
 // The list opens on this many and says so. A busy year is a few thousand
 // cards, and handing the browser all of them is what made other lists time out.
 export const JOB_CARD_LIST_CAP = 300;
 
 export function readJobCardFilter(params: {
-  q?: unknown; date?: unknown; priority?: unknown;
+  q?: unknown; date?: unknown; priority?: unknown; status?: unknown;
 }): JobCardFilter {
   const q = typeof params.q === "string" ? params.q.trim().slice(0, 80) : "";
   const date =
     typeof params.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(params.date) ? params.date : "";
   const priority = isJobPriority(params.priority) ? params.priority : "";
-  return { q, date, priority };
+  const status = isJobCardStatus(params.status) ? params.status : "";
+  return { q, date, priority, status };
 }
 
 // The same narrowing as the database's, for the document path. Case is ignored
 // the way SQLite's LIKE ignores it.
 export function matchesJobCard(r: JobCardRow, f: JobCardFilter): boolean {
   if (f.priority && r.priority !== f.priority) return false;
+  if (f.status && r.status !== f.status) return false;
   if (f.date && !r.receivedAt.startsWith(f.date)) return false;
   if (!f.q) return true;
   const q = f.q.toLowerCase();
@@ -174,6 +374,12 @@ export function indiaNowInput(now: Date = new Date()): string {
     `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1, 2)}-${pad(d.getUTCDate(), 2)}` +
     `T${pad(d.getUTCHours(), 2)}:${pad(d.getUTCMinutes(), 2)}`
   );
+}
+
+// The same, for a moment stored as an ISO time: when something was done.
+export function formatMoment(iso: string): string {
+  const t = new Date(iso);
+  return isNaN(t.getTime()) ? iso || "" : formatReceived(indiaNowInput(t));
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
