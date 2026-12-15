@@ -448,37 +448,42 @@ function Qc({ card }: { card: JobCard }) {
   const router = useRouter();
   // QC looks at the pieces in the box; a held piece is not there to pass.
   const nos = inBoxNos(card);
-  const [open, setOpen] = useState(false);
-  // Stock number to reason, for the pieces ticked.
-  const [ticked, setTicked] = useState<Record<string, string>>({});
+  // The owner's way round: QC ticks each piece that passed, from the stock
+  // numbers data entry wrote, and every piece left unticked has failed. A
+  // failed piece still needs its reason, as it always has.
+  const [passed, setPassed] = useState<Set<string>>(new Set());
+  const [reasons, setReasons] = useState<Record<string, string>>({});
   const [remarks, setRemarks] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
-  const failedCount = Object.keys(ticked).length;
-  const allFail = failedCount === nos.length && nos.length > 0;
-  const failed = nos.filter((n) => n in ticked).map((n) => ({ stockNo: n, reason: ticked[n] }));
-
-  async function pass() {
-    setError("");
-    setSaving(true);
-    try {
-      await send(card.id, { action: "qcpass", remarks, rev: card.rev || 0 }, "Could not save the QC result.");
-      router.refresh();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not save the QC result.");
-    } finally {
-      setSaving(false);
-    }
-  }
+  const failedNos = nos.filter((n) => !passed.has(n));
+  const failed = failedNos.map((n) => ({ stockNo: n, reason: reasons[n] || "" }));
+  const allPassed = nos.length > 0 && failedNos.length === 0;
+  const allFail = nos.length > 0 && passed.size === 0;
 
   async function save() {
     setError("");
+    if (allPassed) {
+      setSaving(true);
+      try {
+        await send(card.id, { action: "qcpass", remarks, rev: card.rev || 0 }, "Could not save the QC result.");
+        router.refresh();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Could not save the QC result.");
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
     const read = readSplit(failed, nos);
     if (!read.ok) {
       setError(read.error);
       return;
     }
+    if (allFail && !window.confirm(
+      "No piece is ticked as passed. The whole box will be marked QC failed, back to manufacturer. Go ahead?"
+    )) return;
     setSaving(true);
     try {
       const data = await send(card.id, { action: "qc", failed, remarks, rev: card.rev || 0 }, "Could not save the QC result.");
@@ -487,7 +492,6 @@ function Qc({ card }: { card: JobCard }) {
         router.push(`/jobcards/${encodeURIComponent(card.id)}?split=${encodeURIComponent(child.id)}`);
         return;
       }
-      setOpen(false);
       router.refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not save the QC result.");
@@ -498,106 +502,68 @@ function Qc({ card }: { card: JobCard }) {
 
   if (!canSplit(card)) return null;
 
-  const remarksBox = (
-    <label className="field" htmlFor="jc-qc-remarks">
-      <span>Remarks (if any)</span>
-      <input
-        id="jc-qc-remarks"
-        maxLength={MAX_REMARKS}
-        value={remarks}
-        onChange={(e) => setRemarks(e.target.value)}
-      />
-    </label>
-  );
+  const toggle = (n: string, on: boolean) =>
+    setPassed((cur) => {
+      const next = new Set(cur);
+      if (on) next.add(n);
+      else next.delete(n);
+      return next;
+    });
 
   return (
     <div className="jc-step-form">
-      {!open ? (
-        <>
-          <p className="hint">The box should have {pcsWord(nos.length)} for QC.</p>
-          {remarksBox}
-          {error && <p className="save-error" role="alert">{error}</p>}
-          <div className="jc-btns">
-            <button type="button" className="btn btn-primary" onClick={pass} disabled={saving}>
-              {saving ? "Saving…" : "All passed"}
-            </button>
-            <button type="button" className="btn" onClick={() => setOpen(true)} disabled={saving}>
-              Some pieces failed QC
-            </button>
-          </div>
-        </>
-      ) : (
-        <>
-          <p className="hint">Tick each piece that failed and write why.</p>
-          <ul className="jc-qc">
-            {nos.map((n) => {
-              const on = n in ticked;
-              const fid = `jc-qc-${n.replace(/[^A-Za-z0-9]/g, "_")}`;
-              return (
-                <li key={n} className={on ? "on" : ""}>
-                  <label className="jc-qc-tick" htmlFor={fid}>
-                    <input
-                      id={fid}
-                      type="checkbox"
-                      checked={on}
-                      onChange={(e) =>
-                        setTicked((cur) => {
-                          const next = { ...cur };
-                          if (e.target.checked) next[n] = "";
-                          else delete next[n];
-                          return next;
-                        })
-                      }
-                    />
-                    {n}
-                  </label>
-                  {on && (
-                    <input
-                      className="jc-qc-why"
-                      aria-label={`Why ${n} failed`}
-                      placeholder="Why it failed"
-                      maxLength={MAX_REASON}
-                      value={ticked[n]}
-                      onChange={(e) => setTicked((cur) => ({ ...cur, [n]: e.target.value }))}
-                    />
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-          <p className={`jc-sum${failedCount ? " off" : " idle"}`}>
-            {failedCount === 0
-              ? "Nothing ticked yet."
-              : allFail
-                ? "Every piece is ticked. This card will be marked QC failed, back to manufacturer. No new card is made."
-                : `${failedCount} failed, ${nos.length - failedCount} passed. The failed pieces move to a new job card.`}
-          </p>
-          {remarksBox}
-          {error && <p className="save-error" role="alert">{error}</p>}
-          <div className="jc-btns">
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={save}
-              disabled={saving || failedCount === 0}
-            >
-              {saving ? "Saving…" : "Save the QC result"}
-            </button>
-            <button
-              type="button"
-              className="btn"
-              disabled={saving}
-              onClick={() => {
-                setOpen(false);
-                setTicked({});
-                setError("");
-              }}
-            >
-              Cancel
-            </button>
-          </div>
-        </>
-      )}
+      <p className="hint">
+        Tick each piece that passed QC.
+        <br />Any piece left unticked has failed. Write why for each one.
+      </p>
+      <div className="jc-btns">
+        <button type="button" className="btn" disabled={saving}
+          onClick={() => setPassed(allPassed ? new Set() : new Set(nos))}>
+          {allPassed ? "Untick all" : "Tick all as passed"}
+        </button>
+      </div>
+      <ul className="jc-qc">
+        {nos.map((n) => {
+          const ok = passed.has(n);
+          const fid = `jc-qc-${n.replace(/[^A-Za-z0-9]/g, "_")}`;
+          return (
+            <li key={n} className={ok ? "" : "on"}>
+              <label className="jc-qc-tick" htmlFor={fid}>
+                <input id={fid} type="checkbox" checked={ok} onChange={(e) => toggle(n, e.target.checked)} />
+                {n}
+                <span className="jc-qc-state">{ok ? " Passed" : " Failed"}</span>
+              </label>
+              {!ok && (
+                <input
+                  className="jc-qc-why"
+                  aria-label={`Why ${n} failed`}
+                  placeholder="Why it failed"
+                  maxLength={MAX_REASON}
+                  value={reasons[n] || ""}
+                  onChange={(e) => setReasons((cur) => ({ ...cur, [n]: e.target.value }))}
+                />
+              )}
+            </li>
+          );
+        })}
+      </ul>
+      <p className={`jc-sum${allPassed ? " idle" : " off"}`}>
+        {allPassed
+          ? `All ${nos.length} passed.`
+          : allFail
+            ? "No piece is ticked as passed. The whole box will be marked QC failed, back to manufacturer. No new card is made."
+            : `${passed.size} passed, ${failedNos.length} failed. The failed pieces move to a new job card.`}
+      </p>
+      <label className="field" htmlFor="jc-qc-remarks">
+        <span>Remarks (if any)</span>
+        <input id="jc-qc-remarks" maxLength={MAX_REMARKS} value={remarks} onChange={(e) => setRemarks(e.target.value)} />
+      </label>
+      {error && <p className="save-error" role="alert">{error}</p>}
+      <div className="jc-btns">
+        <button type="button" className="btn btn-primary" onClick={save} disabled={saving || nos.length === 0}>
+          {saving ? "Saving…" : "Save the QC result"}
+        </button>
+      </div>
     </div>
   );
 }
