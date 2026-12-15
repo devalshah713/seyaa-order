@@ -240,7 +240,7 @@ export default function StockBookClient({
         />
         <Link href="/stockbook/prices" className="btn">Price list</Link>
         <a href="/api/stockbook/export" className="btn">Export to Excel</a>
-        {isAdmin && <Link href="/stockbook/import" className="btn">Import from Excel</Link>}
+        <Link href="/stockbook/import" className="btn">Import from Excel</Link>
         <Link href="/stockbook/new" className="btn btn-primary">+ Take into Stock</Link>
       </div>
 

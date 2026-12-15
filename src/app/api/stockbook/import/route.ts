@@ -2,10 +2,13 @@
 //
 // The browser reads the workbook and sends pieces here; nothing it says is
 // taken on trust. Every piece is checked again, the stock numbers already in
-// the book are asked for again inside the write, and only an admin may do any
-// of it, because one import adds thousands of entries at once.
+// the book are asked for again inside the write. Anyone with the Stock Book may
+// import, as the owner asked, since the office's staff keep the workbook.
+// Undoing an import takes thousands of entries out at once, so that stays with
+// an admin.
 import { NextRequest, NextResponse } from "next/server";
-import { requireAdmin } from "@/lib/currentUser";
+import { currentSession } from "@/lib/currentUser";
+import { canUseModule } from "@/lib/access";
 import {
   importStockBatch, listStockImports, stockNosInBook, undoImportBatch,
 } from "@/lib/stockBookStore";
@@ -18,7 +21,15 @@ import { stockKey } from "@/lib/memoFormat";
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-const ADMIN_ONLY = "Only an admin can import stock or undo an import.";
+const NO_ACCESS = "Only someone with the Stock Book can import stock.";
+const ADMIN_ONLY = "Only an admin can undo an import.";
+
+// The person importing: signed in and given the Stock Book (an admin always is).
+async function importer() {
+  const session = await currentSession();
+  if (!session) return null;
+  return session.role === "admin" || canUseModule(session, "stockbook") ? session : null;
+}
 // An import is one sitting. A batch carrying an import id started longer ago
 // than this is refused, so an old id cannot be used to stamp new entries.
 const IMPORT_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -27,7 +38,7 @@ const msg = (err: unknown) => (err instanceof Error ? err.message : String(err))
 const bad = (error: string, status = 400) => NextResponse.json({ error }, { status });
 
 export async function GET(): Promise<NextResponse> {
-  if (!(await requireAdmin())) return bad(ADMIN_ONLY, 403);
+  if (!(await importer())) return bad(NO_ACCESS, 403);
   try {
     return NextResponse.json({ imports: await listStockImports() });
   } catch (err) {
@@ -36,8 +47,8 @@ export async function GET(): Promise<NextResponse> {
 }
 
 export async function POST(req: NextRequest): Promise<NextResponse> {
-  const session = await requireAdmin();
-  if (!session) return bad(ADMIN_ONLY, 403);
+  const session = await importer();
+  if (!session) return bad(NO_ACCESS, 403);
 
   let body: Record<string, unknown>;
   try {
@@ -48,7 +59,10 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
   if (body.action === "check") return check(body);
   if (body.action === "import") return importBatch(body, session.username);
-  if (body.action === "undo") return undo(body);
+  if (body.action === "undo") {
+    if (session.role !== "admin") return bad(ADMIN_ONLY, 403);
+    return undo(body);
+  }
   return bad("Invalid request.");
 }
 

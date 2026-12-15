@@ -32,7 +32,7 @@ function when(iso: string): string {
 // The file is read here, in the browser, and never sent whole: the server only
 // ever sees a hundred pieces at a time. Nothing is saved until the preview has
 // been read and the import button pressed.
-export default function ImportClient() {
+export default function ImportClient({ canUndo }: { canUndo: boolean }) {
   const [fileName, setFileName] = useState("");
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -309,9 +309,11 @@ export default function ImportClient() {
                 <b>{when(s.at)}</b> by {s.by}
                 <br />{s.file || "workbook"}: {s.count} pieces still in the book
               </div>
-              <button type="button" className="btn" disabled={!!busy} onClick={() => void undo(s)}>
-                Undo this import
-              </button>
+              {canUndo && (
+                <button type="button" className="btn" disabled={!!busy} onClick={() => void undo(s)}>
+                  Undo this import
+                </button>
+              )}
             </li>
           ))}
         </ul>
