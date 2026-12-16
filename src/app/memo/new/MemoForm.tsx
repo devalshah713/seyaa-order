@@ -1,4 +1,5 @@
 "use client";
+import { repeatedCodes, repeatedMessage } from "@/lib/memoInput";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import MemoSheet from "@/components/MemoSheet";
@@ -154,6 +155,10 @@ export default function MemoForm({
     }, 450);
     return () => clearTimeout(t);
   }, [codesKey]);
+
+  // The same stock number twice on one memo is refused, here as it is typed
+  // and again by the server.
+  const repeated = useMemo(() => repeatedCodes(allCodes), [allCodes]);
 
   const blockedCodes = useMemo(
     () => allCodes.filter((c) => checks[c] && !checks[c].canMemo),
@@ -408,10 +413,13 @@ export default function MemoForm({
 
         <div className="actions">
           <button className="btn btn-primary" onClick={save}
-            disabled={saving || blockedCodes.length > 0 || !partyOk}>
+            disabled={saving || blockedCodes.length > 0 || repeated.length > 0 || !partyOk}>
             {saving ? "Saving…" : editing ? "Update Memo" : "Save Memo"}
           </button>
         </div>
+        {repeated.length > 0 && (
+          <p className="save-error" role="alert">{repeatedMessage(repeated)}</p>
+        )}
         {blockedCodes.length > 0 && (
           <p className="save-error">
             {blockedCodes.length} piece{blockedCodes.length === 1 ? " is" : "s are"} not available in

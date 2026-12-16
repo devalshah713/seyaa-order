@@ -50,6 +50,24 @@ function normalizeGold(raw: unknown): GoldItem[] {
     .filter((r) => r.description || r.grossWt > 0);
 }
 
+// Stock numbers that appear more than once, each named once, in the order they
+// were written. parseCodes has already put every code in one spelling.
+export function repeatedCodes(codes: string[]): string[] {
+  const seen = new Set<string>();
+  const twice: string[] = [];
+  for (const c of codes) {
+    if (seen.has(c) && !twice.includes(c)) twice.push(c);
+    seen.add(c);
+  }
+  return twice;
+}
+
+export function repeatedMessage(twice: string[]): string {
+  return twice.length === 1
+    ? `${twice[0]} is already on this memo. Each stock number can be entered only once.`
+    : `${twice.join(", ")} are already on this memo. Each stock number can be entered only once.`;
+}
+
 export type ParseResult = { ok: true; value: ParsedMemo } | { ok: false; error: string };
 
 // `kindOverride` is used on edit, where the memo's existing kind wins over
@@ -77,6 +95,11 @@ export function parseMemoBody(
     }
   } else if (!items.length) {
     return { ok: false, error: "Add at least one item with a type or stock number." };
+  } else {
+    // A piece goes out on a memo once. The same stock number twice, in one
+    // line or across lines, is a typing slip that would count the piece twice.
+    const twice = repeatedCodes(items.flatMap((it) => it.stockNos));
+    if (twice.length) return { ok: false, error: repeatedMessage(twice) };
   }
 
   const allowed: readonly string[] = gold ? GOLD_PURPOSES : PURPOSES;
