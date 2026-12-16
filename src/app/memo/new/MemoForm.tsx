@@ -12,6 +12,8 @@ import {
   fmtWeight,
   normalizeTouch,
   parseCodes,
+  duplicateStockNos,
+  duplicateStockMessage,
   parseWeight,
   partyKey,
   todayInput,
@@ -155,6 +157,10 @@ export default function MemoForm({
     return () => clearTimeout(t);
   }, [codesKey]);
 
+  // The same stock number typed twice, in one row or across rows.
+  const dupes = useMemo(() => (gold ? [] : duplicateStockNos(sheetItems)), [gold, sheetItems]);
+  const dupeCodes = useMemo(() => new Set(dupes.map((d) => d.stockNo)), [dupes]);
+
   const blockedCodes = useMemo(
     () => allCodes.filter((c) => checks[c] && !checks[c].canMemo),
     [allCodes, checks]
@@ -206,6 +212,9 @@ export default function MemoForm({
       }
     } else if (!itemsPayload.length) {
       setError("Add at least one item (type or stock number) before saving.");
+      return;
+    } else if (dupes.length) {
+      setError(duplicateStockMessage(dupes));
       return;
     }
 
@@ -389,9 +398,17 @@ export default function MemoForm({
                   {(() => {
                     const codes = parseCodes(it.stock);
                     const bad = codes.filter((c) => checks[c] && !checks[c].canMemo);
-                    if (!bad.length) return null;
+                    const repeated = [...new Set(codes.filter((c) => dupeCodes.has(c)))];
+                    if (!bad.length && !repeated.length) return null;
                     return (
                       <ul className="stock-block">
+                        {repeated.map((c) => {
+                          const d = dupes.find((x) => x.stockNo === c)!;
+                          const where = d.rows.length > 1
+                            ? `also in row ${d.rows.filter((r) => r !== i + 1).join(", ")}`
+                            : "typed twice in this row";
+                          return <li key={`dup-${c}`}><strong>{c}</strong> — already on this memo ({where})</li>;
+                        })}
                         {bad.map((c) => (
                           <li key={c}><strong>{c}</strong> — {checks[c].reason}</li>
                         ))}
@@ -408,7 +425,7 @@ export default function MemoForm({
 
         <div className="actions">
           <button className="btn btn-primary" onClick={save}
-            disabled={saving || blockedCodes.length > 0 || !partyOk}>
+            disabled={saving || blockedCodes.length > 0 || dupes.length > 0 || !partyOk}>
             {saving ? "Saving…" : editing ? "Update Memo" : "Save Memo"}
           </button>
         </div>
@@ -418,6 +435,7 @@ export default function MemoForm({
             India. Only stock located in INDIA can go out on a memo.
           </p>
         )}
+        {dupes.length > 0 && <p className="save-error">{duplicateStockMessage(dupes)}</p>}
         {checkError && <p className="save-error">{checkError}</p>}
         {expired && (
           <div className="session-expired">

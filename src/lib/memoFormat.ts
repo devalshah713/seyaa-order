@@ -642,6 +642,38 @@ export function parseCodes(raw: string): string[] {
     .filter((c) => c.length > 0);
 }
 
+// --- The same stock number twice on one memo ---------------------------------
+//
+// A piece can only go out once on a memo, so a number that appears twice is a
+// typing mistake: in the same row, or in two rows (say once under Ring and
+// again under Pendant). Numbers are compared with parseCodes' cleaning, so
+// "ss1024" and "SS1024" are the same piece. The form and the server both ask
+// this one function, so they never disagree about what counts as a repeat.
+//
+// Returns each repeated number once, in the order it first appears, with the
+// rows (counted from 1) it was typed in.
+export type DuplicateStock = { stockNo: string; rows: number[]; count: number };
+
+export function duplicateStockNos(items: { stockNos: string[] }[]): DuplicateStock[] {
+  const seen = new Map<string, DuplicateStock>();
+  items.forEach((it, i) => {
+    for (const code of it.stockNos) {
+      const hit = seen.get(code);
+      if (!hit) { seen.set(code, { stockNo: code, rows: [i + 1], count: 1 }); continue; }
+      hit.count += 1;
+      if (!hit.rows.includes(i + 1)) hit.rows.push(i + 1);
+    }
+  });
+  return [...seen.values()].filter((d) => d.count > 1);
+}
+
+export function duplicateStockMessage(dupes: DuplicateStock[]): string {
+  const list = dupes
+    .map((d) => (d.rows.length > 1 ? `${d.stockNo} (rows ${d.rows.slice(0, -1).join(", ")} and ${d.rows[d.rows.length - 1]})` : `${d.stockNo} (row ${d.rows[0]}, ${d.count} times)`))
+    .join(", ");
+  return `The same stock number is entered more than once on this memo: ${list}. Each piece can go on a memo only once. Remove the repeat and save again.`;
+}
+
 // --- When two stock numbers are the same piece -------------------------------
 //
 // The audit asks seven modules the same question about the same number, so

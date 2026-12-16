@@ -1,7 +1,7 @@
 // Shared request-body parsing for the create (POST) and edit (PATCH) routes,
 // so a gold memo is validated identically whichever way it arrives. Nothing
 // here trusts the client: weights, touch and purposes are all re-derived.
-import { GOLD_PURPOSES, PURPOSES, fineWeight, normalizeTouch, parseCodes, parseWeight, type MemoKind } from "./memoFormat";
+import { GOLD_PURPOSES, PURPOSES, duplicateStockMessage, duplicateStockNos, fineWeight, normalizeTouch, parseCodes, parseWeight, type MemoKind } from "./memoFormat";
 import type { GoldItem, MemoItem } from "./memoStore";
 
 export type ParsedMemo = {
@@ -77,6 +77,11 @@ export function parseMemoBody(
     }
   } else if (!items.length) {
     return { ok: false, error: "Add at least one item with a type or stock number." };
+  } else {
+    // The same piece cannot go out twice on one memo. Checked here as well as
+    // on the form, so an old open tab or a direct request cannot slip it past.
+    const dupes = duplicateStockNos(items);
+    if (dupes.length) return { ok: false, error: duplicateStockMessage(dupes) };
   }
 
   const allowed: readonly string[] = gold ? GOLD_PURPOSES : PURPOSES;
