@@ -958,6 +958,10 @@ table.pieces-table td:nth-child(2) { width: 170px; }
     border-top: 1px solid var(--panel-line); padding-top: 8px;
     /* A long menu on a short screen still has to reach its last item. */
     max-height: calc(100vh - 120px); overflow-y: auto;
+    /* And its first. The bar's own rule packs links to the end, which in a
+       column that overflows pushes the top items (New Memo, Gold Memo,
+       Orders, History) above the scroll, where nobody can reach them. */
+    justify-content: flex-start;
   }
   .topbar nav a { font-size: 15px; padding: 11px 12px; }
   .topbar .nav-sep { display: none; }
