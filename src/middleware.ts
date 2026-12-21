@@ -16,7 +16,11 @@ import {
 } from "@/lib/session";
 import { canAccessPath, landingPath } from "@/lib/access";
 
-const PUBLIC_PATHS = ["/login"];
+// The app manifest is read by Chrome without the sign-in cookie when the portal
+// is installed on a phone, so it has to answer without a session. It holds no
+// records, only the name, colours and icon paths. The icons themselves are
+// .png files, which the matcher below already leaves alone.
+const PUBLIC_PATHS = ["/login", "/manifest.webmanifest"];
 const PUBLIC_APIS = ["/api/auth/login", "/api/auth/setup", "/api/auth/status"];
 
 function isPublic(pathname: string): boolean {

@@ -619,17 +619,22 @@ export default function JangadClient({
                           className={`jg-pickcol${pickSpan > 1 ? " merged" : ""}`}
                           rowSpan={pickSpan > 1 ? pickSpan : undefined}
                         >
-                          <input
-                            type="checkbox"
-                            checked={pickCovers.every((id) => picked.has(id))}
-                            ref={(el) => {
-                              if (!el) return;
-                              const some = pickCovers.some((id) => picked.has(id));
-                              el.indeterminate = some && !pickCovers.every((id) => picked.has(id));
-                            }}
-                            onChange={(e) => toggle(pickCovers, e.target.checked)}
-                            aria-label={`Select ${fullPieceNo(r)}`}
-                          />
+                          {/* The label is the tap target on a phone, so a
+                              thumb does not have to land on the box itself.
+                              It has no style of its own on a wide screen. */}
+                          <label className="jg-pickhit">
+                            <input
+                              type="checkbox"
+                              checked={pickCovers.every((id) => picked.has(id))}
+                              ref={(el) => {
+                                if (!el) return;
+                                const some = pickCovers.some((id) => picked.has(id));
+                                el.indeterminate = some && !pickCovers.every((id) => picked.has(id));
+                              }}
+                              onChange={(e) => toggle(pickCovers, e.target.checked)}
+                              aria-label={`Select ${fullPieceNo(r)}`}
+                            />
+                          </label>
                         </td>
                       )}
                       <td className="jg-sr">

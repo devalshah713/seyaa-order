@@ -21,6 +21,10 @@ import Logo from "@/components/Logo";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "Order Board — Seyaa Solitaire" };
+// The board is a fixed 820px picture meant to be shared whole. On a phone the
+// page is laid out 820px wide and shown shrunk to fit the screen, so it can be
+// read and screenshotted in one piece instead of scrolling sideways.
+export const viewport = { width: 820, initialScale: undefined };
 
 export default async function BoardPage(props: {
   searchParams: Promise<{ part?: string }>;

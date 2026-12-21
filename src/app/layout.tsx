@@ -15,6 +15,12 @@ export const viewport = {
   width: "device-width",
   initialScale: 1,
   viewportFit: "cover" as const,
+  // The colour of the phone's status bar and of the installed app's window,
+  // matched to the top bar in each theme.
+  themeColor: [
+    { media: "(prefers-color-scheme: light)", color: "#FFFFFF" },
+    { media: "(prefers-color-scheme: dark)", color: "#232019" },
+  ],
 };
 
 export default async function RootLayout({ children }: { children: ReactNode }) {
