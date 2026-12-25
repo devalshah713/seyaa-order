@@ -617,17 +617,105 @@ export function linesFor(
 
 export type MemoStatus = "out" | "partial" | "closed";
 
-export function statusOf(lines: StockLine[]): MemoStatus {
-  if (!lines.length) return "closed";
-  const settled = lines.filter((l) => l.outcome).length;
+// The status rules, written once in terms of two counts: how many pieces the
+// memo carries and how many of them have an outcome. The memo history works
+// these counts out in the database, so it cannot hand over lines; statusOf()
+// and statusLabel() below go through the same two functions, so the history
+// and the memo's own page can never word or judge a memo differently.
+export function statusFromCounts(settled: number, total: number): MemoStatus {
+  if (!total) return "closed";
   if (settled === 0) return "out";
-  return settled === lines.length ? "closed" : "partial";
+  return settled === total ? "closed" : "partial";
+}
+
+export function statusLabelFromCounts(s: MemoStatus, settled: number, total: number): string {
+  if (s === "closed") return "Closed";
+  if (s === "out") return "Out";
+  return `${settled} of ${total} settled`;
+}
+
+const settledOf = (lines: StockLine[]): number => lines.filter((l) => l.outcome).length;
+
+export function statusOf(lines: StockLine[]): MemoStatus {
+  return statusFromCounts(settledOf(lines), lines.length);
 }
 
 export function statusLabel(s: MemoStatus, lines: StockLine[]): string {
-  if (s === "closed") return "Closed";
-  if (s === "out") return "Out";
-  return `${lines.filter((l) => l.outcome).length} of ${lines.length} settled`;
+  return statusLabelFromCounts(s, settledOf(lines), lines.length);
+}
+
+// --- The memo history, one page of it ----------------------------------------
+//
+// The history is thousands of memos and every one of them carries its stock
+// events, which is more than one request may read on the free plan. So the
+// server sends only the newest memos that match, each already reduced to what
+// its row shows, and the filters travel in the address bar so the server can
+// find the older ones when they are asked for.
+
+export const MEMO_STATUSES: readonly MemoStatus[] = ["out", "partial", "closed"];
+export const isMemoStatus = (v: unknown): v is MemoStatus =>
+  typeof v === "string" && (MEMO_STATUSES as readonly string[]).includes(v);
+
+export type MemoKindTab = "all" | "jewellery" | "gold";
+
+export type MemoHistoryFilters = {
+  q: string;
+  kind: MemoKindTab;
+  to: string;
+  purpose: string;
+  status: "" | MemoStatus;
+  from: string;
+  until: string;
+};
+
+// One row of the history, and nothing a row does not show or link to.
+// `status` is null exactly when the memo is a gold one, which carries no stock
+// lines and so has no settlement status.
+export type MemoHistoryRow = {
+  id: string;
+  memoNo: string;
+  kind: MemoKind;
+  date: string;
+  to: string;
+  purpose: string;
+  totalPcs: number;
+  totalFineWt: number;
+  status: MemoStatus | null;
+  label: string;
+};
+
+export type MemoHistoryPage = {
+  rows: MemoHistoryRow[];
+  // Counted over the whole book, as the tabs always were.
+  counts: Record<MemoKindTab, number>;
+  // Every recipient and purpose in the book under the chosen tab, so a
+  // dropdown offers older names too and not only the ones on this page.
+  options: { to: string[]; purpose: string[] };
+  cap: number;
+  // True when more memos match than the page carries. The screen says so.
+  more: boolean;
+  filtered: boolean;
+};
+
+// How many memos one page of the history carries. Enough for weeks of the
+// office's work, and few enough to stay well inside the free plan's processor
+// allowance.
+export const MEMO_HISTORY_CAP = 300;
+
+// The filters from the address bar, cleaned. Anything not recognised is read
+// as no filter rather than as a filter that matches nothing.
+export function memoHistoryFilters(p: Record<string, string | undefined>): MemoHistoryFilters {
+  const kind = p.kind === "jewellery" || p.kind === "gold" ? p.kind : "all";
+  const date = (v: string | undefined) => (/^\d{4}-\d{2}-\d{2}$/.test(v || "") ? (v as string) : "");
+  return {
+    q: (p.q || "").trim(),
+    kind,
+    to: p.to || "",
+    purpose: p.purpose || "",
+    status: isMemoStatus(p.status) ? p.status : "",
+    from: date(p.from),
+    until: date(p.until),
+  };
 }
 
 // Split a free-text box into clean stock codes. Each code keeps only letters

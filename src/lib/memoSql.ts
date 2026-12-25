@@ -62,7 +62,7 @@ import {
   applyMemoSchema,
   isMissingColumn,
 } from "./sqlSchema";
-import { stockKey, type Party, type StockEvent } from "./memoFormat";
+import { stockKey, type MemoHistoryFilters, type Party, type StockEvent } from "./memoFormat";
 import type { Memo, MemoItem, GoldItem, Order } from "./memoStore";
 import type { Quotation } from "./quotationConfig";
 import { isCadStatus, type CadRequest, type CadRow } from "./cadConfig";
@@ -153,15 +153,115 @@ export async function sqlListMemos(): Promise<Memo[]> {
 
 // The hot one: the memo history, which is the page the office keeps open.
 //
-// Two queries, neither of which reads a `doc`. The memos come back as their own
-// columns and the events whole, because the history needs every event to work
-// out each memo's settlement status.
-export async function sqlListMemoHistory(): Promise<{ memos: Memo[]; events: StockEvent[] }> {
-  const [memos, events] = await Promise.all([
-    sqlAll<MemoRow>(`SELECT ${MEMO_LIST_COLUMNS} FROM ${MEMO_TABLE} ORDER BY created_at DESC`),
-    sqlAll<{ doc: string }>(`SELECT doc FROM ${EVENT_TABLE} ORDER BY recorded_at`),
+// It used to read every memo and every stock event whole and hand them all to
+// the browser to work out each memo's status. With thousands of each that is
+// more processor time than one request is allowed, and the Worker was stopped
+// part way (Cloudflare error 1102). So the database does the work: it narrows
+// the memos, counts each memo's pieces and how many of them have an outcome,
+// and returns one page of small rows. The Worker parses a few hundred short
+// rows and nothing else; no `doc` and no event is read into it.
+
+// A memo's JSON columns, made safe to expand. A row written by something other
+// than this portal could hold text that is not JSON, and json_each() would
+// fail the whole page over it; rowToMemo() reads such a row as "no rows on the
+// memo", and this is the same reading.
+const itemsOf = (column: string) => `(CASE WHEN json_valid(${column}) THEN ${column} ELSE '[]' END)`;
+
+// Every stock number on memo `m`, once per time it is written, exactly as
+// linesFor() makes one line per stock number on the memo.
+const LINES_OF_M = `json_each(${itemsOf("m.items")}) AS i, json_each(i.value, '$.stockNos') AS s`;
+
+// Whether the piece on line `s` has an outcome. linesFor() takes the latest
+// event for the piece on this memo, a later recording winning a tie, and the
+// piece is settled when that event carries an outcome. The same question, put
+// to the event index on memo_id.
+const SETTLED_S = `(SELECT json_extract(e.doc, '$.outcome') FROM ${EVENT_TABLE} AS e
+    WHERE e.memo_id = m.id AND e.stock_no = s.value
+    ORDER BY e.recorded_at DESC, e.rowid DESC LIMIT 1)`;
+
+// The search box. Built the way the browser used to build it: the memo's own
+// fields, then every type, every stock number and every gold description,
+// joined with spaces and lower-cased, and asked whether it contains the words
+// typed. Done in the database so an old memo is found by a stock number on it.
+const HAY_OF_M = `lower(
+  m.memo_no || ' ' || m.to_party || ' ' || m.through || ' ' || m.mobile || ' ' ||
+  m.purpose || ' ' || m.against_memo_no || ' ' ||
+  coalesce((SELECT group_concat(json_extract(i.value, '$.type'), ' ') FROM json_each(${itemsOf("m.items")}) AS i), '') || ' ' ||
+  coalesce((SELECT group_concat(s.value, ' ') FROM ${LINES_OF_M}), '') || ' ' ||
+  coalesce((SELECT group_concat(json_extract(g.value, '$.description'), ' ') FROM json_each(${itemsOf("m.gold_items")}) AS g), '')
+)`;
+
+// The status as the database sees it, for the Status filter only. The rule is
+// statusFromCounts() in memoFormat.ts; the label on screen is always worked
+// out by that function from the two counts, and the tests check the two
+// agree.
+const STATUS_OF_ROW = `CASE WHEN kind = 'gold' THEN NULL
+  WHEN lines = 0 THEN 'closed'
+  WHEN settled = 0 THEN 'out'
+  WHEN settled = lines THEN 'closed'
+  ELSE 'partial' END`;
+
+export type MemoHistorySqlRow = {
+  id: string;
+  memo_no: string;
+  kind: string;
+  memo_date: string;
+  to_party: string;
+  purpose: string;
+  total_pcs: number;
+  total_fine_wt: number;
+  lines: number;
+  settled: number;
+};
+
+export async function sqlMemoHistoryPage(
+  f: MemoHistoryFilters,
+  limit: number
+): Promise<{
+  rows: MemoHistorySqlRow[];
+  counts: { kind: string; n: number }[];
+  to: string[];
+  purpose: string[];
+}> {
+  const tab = f.kind === "gold" ? "m.kind = 'gold'" : f.kind === "jewellery" ? "m.kind <> 'gold'" : "1 = 1";
+  const where: string[] = [tab];
+  const params: unknown[] = [];
+  if (f.to) { where.push("m.to_party = ?"); params.push(f.to); }
+  if (f.purpose) { where.push("m.purpose = ?"); params.push(f.purpose); }
+  if (f.from) { where.push("m.memo_date >= ?"); params.push(f.from); }
+  if (f.until) { where.push("m.memo_date <= ?"); params.push(f.until); }
+  const needle = f.q.trim().toLowerCase();
+  if (needle) { where.push(`instr(${HAY_OF_M}, ?) > 0`); params.push(needle); }
+
+  // Without a status filter the newest memos are cut to the page first and only
+  // those are counted. With one, every matching memo has to be counted to know
+  // which match, which is work for the database and not for the Worker.
+  const inner = `SELECT m.id, m.memo_no, m.kind, m.memo_date, m.to_party, m.purpose,
+    m.total_pcs, m.total_fine_wt, m.created_at,
+    CASE WHEN m.kind = 'gold' THEN 0 ELSE (SELECT count(*) FROM ${LINES_OF_M}) END AS lines,
+    CASE WHEN m.kind = 'gold' THEN 0 ELSE (SELECT count(*) FROM ${LINES_OF_M}
+      WHERE coalesce(${SETTLED_S}, '') <> '') END AS settled
+  FROM ${MEMO_TABLE} AS m
+  WHERE ${where.join(" AND ")}`;
+
+  const rowsQuery = f.status
+    ? `SELECT * FROM (${inner}) WHERE ${STATUS_OF_ROW} = ? ORDER BY created_at DESC LIMIT ?`
+    : `${inner} ORDER BY m.created_at DESC LIMIT ?`;
+  const rowsParams = f.status ? [...params, f.status, limit] : [...params, limit];
+
+  const optionsWhere = tab.replace(/m\./g, "");
+  const [rows, counts, to, purpose] = await sqlBatch<Record<string, unknown>>([
+    { query: rowsQuery, params: rowsParams },
+    { query: `SELECT kind, count(*) AS n FROM ${MEMO_TABLE} GROUP BY kind` },
+    { query: `SELECT DISTINCT to_party AS v FROM ${MEMO_TABLE} WHERE ${optionsWhere} AND to_party <> ''` },
+    { query: `SELECT DISTINCT purpose AS v FROM ${MEMO_TABLE} WHERE ${optionsWhere} AND purpose <> ''` },
   ]);
-  return { memos: memos.map(rowToMemo), events: events.map(parseDoc<StockEvent>) };
+  return {
+    rows: (rows.results || []) as unknown as MemoHistorySqlRow[],
+    counts: (counts.results || []) as unknown as { kind: string; n: number }[],
+    to: (to.results || []).map((r) => str(r.v)),
+    purpose: (purpose.results || []).map((r) => str(r.v)),
+  };
 }
 
 export async function sqlGetMemo(id: string): Promise<Memo | null> {

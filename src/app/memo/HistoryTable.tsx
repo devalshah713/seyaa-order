@@ -1,97 +1,82 @@
 "use client";
-import { useMemo, useState } from "react";
+import { useEffect, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import {
   fmtWeight,
   formatDate,
-  linesFor,
-  statusLabel,
-  statusOf,
+  type MemoHistoryFilters,
+  type MemoHistoryPage,
+  type MemoHistoryRow,
+  type MemoKindTab,
   type MemoStatus,
-  type StockEvent,
-  type StockLine,
 } from "@/lib/memoFormat";
-import type { Memo } from "@/lib/memoStore";
 
-// One memo with its status worked out. `status` is null exactly when the memo
-// is a gold one, which carries no stock lines and so has no settlement status.
-type Row = { memo: Memo; status: MemoStatus | null; lines: StockLine[] };
+// The filters as the address bar writes them, so the page in hand and the page
+// being asked for can be compared without the key order mattering.
+function asQuery(f: MemoHistoryFilters): string {
+  const out = new URLSearchParams();
+  if (f.q.trim()) out.set("q", f.q.trim());
+  if (f.kind !== "all") out.set("kind", f.kind);
+  if (f.to) out.set("to", f.to);
+  if (f.purpose) out.set("purpose", f.purpose);
+  if (f.status) out.set("status", f.status);
+  if (f.from) out.set("from", f.from);
+  if (f.until) out.set("until", f.until);
+  return out.toString();
+}
 
-export default function HistoryTable({ memos, events }: { memos: Memo[]; events: StockEvent[] }) {
+const plain = (n: number) => n.toLocaleString("en-IN");
+
+// The memo history. The server sends one page of rows, already narrowed and
+// with each memo's status worked out, because the whole book with its stock
+// events is more than one request may read. Every filter here goes into the
+// address bar and the server answers with the matching page.
+export default function HistoryTable({ page, filters }: { page: MemoHistoryPage; filters: MemoHistoryFilters }) {
   const router = useRouter();
-  const [q, setQ] = useState("");
-  const [kind, setKind] = useState<"all" | "jewellery" | "gold">("all");
-  const [fTo, setFTo] = useState("");
-  const [fPurpose, setFPurpose] = useState("");
-  const [fStatus, setFStatus] = useState<"" | MemoStatus>("");
-  const [fFrom, setFFrom] = useState("");
-  const [fUntil, setFUntil] = useState("");
+  const [q, setQ] = useState(filters.q);
+  const [kind, setKind] = useState<MemoKindTab>(filters.kind);
+  const [fTo, setFTo] = useState(filters.to);
+  const [fPurpose, setFPurpose] = useState(filters.purpose);
+  const [fStatus, setFStatus] = useState<"" | MemoStatus>(filters.status);
+  const [fFrom, setFFrom] = useState(filters.from);
+  const [fUntil, setFUntil] = useState(filters.until);
   const [busyId, setBusyId] = useState("");
   const [error, setError] = useState("");
+  const [pending, startTransition] = useTransition();
 
-  const counts = useMemo(
-    () => ({
-      all: memos.length,
-      jewellery: memos.filter((m) => m.kind !== "gold").length,
-      gold: memos.filter((m) => m.kind === "gold").length,
-    }),
-    [memos]
-  );
+  // The filters, into the address bar. Typing waits for a pause, so it is not
+  // one request per letter; a tab, a dropdown or a date goes at once.
+  const wantedFilters: MemoHistoryFilters = {
+    q, kind, to: fTo, purpose: fPurpose, status: fStatus, from: fFrom, until: fUntil,
+  };
+  const wanted = asQuery(wantedFilters);
+  const current = asQuery(filters);
+  const typing = asQuery({ ...wantedFilters, q: filters.q }) === current;
+  useEffect(() => {
+    if (wanted === current) return;
+    const timer = setTimeout(() => {
+      startTransition(() => {
+        router.replace(wanted ? `/memo?${wanted}` : "/memo", { scroll: false });
+      });
+    }, typing ? 400 : 0);
+    return () => clearTimeout(timer);
+  }, [wanted, current, typing, router]);
 
-  // Status is derived from the stock events, so work it out once per memo here.
-  // The lines are carried through to the filter and the render, which both use
-  // them: scanning the whole event list again per row is what made this page
-  // run out of CPU.
-  const withStatus = useMemo<Row[]>(
-    () =>
-      memos.map((m) => {
-        if (m.kind === "gold") return { memo: m, status: null, lines: [] };
-        const lines = linesFor(m.id, m.items, events);
-        return { memo: m, status: statusOf(lines), lines };
-      }),
-    [memos, events]
-  );
-
-  const options = useMemo(() => {
-    const src = kind === "all" ? withStatus : withStatus.filter((r) =>
-      kind === "gold" ? r.memo.kind === "gold" : r.memo.kind !== "gold");
-    const uniq = (xs: string[]) => [...new Set(xs.filter(Boolean))].sort((a, b) => a.localeCompare(b));
-    return {
-      to: uniq(src.map((r) => r.memo.to)),
-      purpose: uniq(src.map((r) => r.memo.purpose)),
-    };
-  }, [withStatus, kind]);
-
-  const filtered = useMemo(() => {
-    const needle = q.trim().toLowerCase();
-    let rows = kind === "all" ? withStatus : withStatus.filter((r) =>
-      kind === "gold" ? r.memo.kind === "gold" : r.memo.kind !== "gold");
-
-    if (fTo) rows = rows.filter((r) => r.memo.to === fTo);
-    if (fPurpose) rows = rows.filter((r) => r.memo.purpose === fPurpose);
-    if (fStatus) rows = rows.filter((r) => r.status === fStatus);
-    if (fFrom) rows = rows.filter((r) => r.memo.date >= fFrom);
-    if (fUntil) rows = rows.filter((r) => r.memo.date <= fUntil);
-
-    if (!needle) return rows;
-    return rows.filter(({ memo: m }) => {
-      const hay = [
-        m.memoNo, m.to, m.through, m.mobile, m.purpose, m.againstMemoNo || "",
-        ...m.items.map((it) => it.type),
-        ...m.items.flatMap((it) => it.stockNos),
-        ...(m.goldItems || []).map((r) => r.description),
-      ].join(" ").toLowerCase();
-      return hay.includes(needle);
-    });
-  }, [q, withStatus, kind, fTo, fPurpose, fStatus, fFrom, fUntil]);
+  const counts = page.counts;
+  const rows = page.rows;
+  // A value set in the address bar that is not in the list any more still
+  // shows what it is filtering by.
+  const toOptions = fTo && !page.options.to.includes(fTo) ? [fTo, ...page.options.to] : page.options.to;
+  const purposeOptions = fPurpose && !page.options.purpose.includes(fPurpose)
+    ? [fPurpose, ...page.options.purpose] : page.options.purpose;
 
   const anyFilter = fTo || fPurpose || fStatus || fFrom || fUntil;
   function clearFilters() {
     setFTo(""); setFPurpose(""); setFStatus(""); setFFrom(""); setFUntil("");
   }
 
-  async function del(m: Memo) {
+  async function del(m: MemoHistoryRow) {
     if (!window.confirm(`Delete memo ${m.memoNo}? This cannot be undone.`)) return;
     setError("");
     setBusyId(m.id);
@@ -137,6 +122,17 @@ export default function HistoryTable({ memos, events }: { memos: Memo[]; events:
         onChange={(e) => setQ(e.target.value)}
         placeholder="Search memo no., recipient, stock number, gold description…"
       />
+      {/* The book is thousands of memos and a page may only carry so many, so
+          when it is cut short it says so and says what to do about it. Silence
+          here would read as a book that had lost memos. */}
+      {page.more && (
+        <p className="jg-focus">
+          {page.filtered
+            ? `More than ${plain(page.cap)} memos match. Showing the latest ${plain(page.cap)}. Narrow the search or the dates to see the rest.`
+            : `Showing the latest ${plain(page.cap)}. Use the search or dates to find older memos.`}
+        </p>
+      )}
+      {pending && <p className="jg-focus">Looking&hellip;</p>}
       {error && <p className="save-error" style={{ marginTop: 0 }}>{error}</p>}
       <table className="history">
         <thead>
@@ -163,13 +159,13 @@ export default function HistoryTable({ memos, events }: { memos: Memo[]; events:
             <th>
               <select value={fTo} onChange={(e) => setFTo(e.target.value)} aria-label="Filter by recipient">
                 <option value="">All</option>
-                {options.to.map((v) => <option key={v} value={v}>{v}</option>)}
+                {toOptions.map((v) => <option key={v} value={v}>{v}</option>)}
               </select>
             </th>
             <th>
               <select value={fPurpose} onChange={(e) => setFPurpose(e.target.value)} aria-label="Filter by purpose">
                 <option value="">All</option>
-                {options.purpose.map((v) => <option key={v} value={v}>{v}</option>)}
+                {purposeOptions.map((v) => <option key={v} value={v}>{v}</option>)}
               </select>
             </th>
             <th />
@@ -190,7 +186,7 @@ export default function HistoryTable({ memos, events }: { memos: Memo[]; events:
           </tr>
         </thead>
         <tbody>
-          {filtered.map(({ memo: m, status, lines }) => (
+          {rows.map((m) => (
             <tr key={m.id} onClick={() => router.push(`/memo/${m.id}`)}>
               <td className="memono">
                 {m.memoNo}
@@ -207,10 +203,10 @@ export default function HistoryTable({ memos, events }: { memos: Memo[]; events:
               <td>
                 {/* status is null only for a gold memo, which is the same row
                     as the first branch; the test keeps TypeScript happy. */}
-                {m.kind === "gold" || status === null ? (
+                {m.kind === "gold" || m.status === null ? (
                   <span className="status-pill closed">—</span>
                 ) : (
-                  <span className={`status-pill ${status}`}>{statusLabel(status, lines)}</span>
+                  <span className={`status-pill ${m.status}`}>{m.label}</span>
                 )}
               </td>
               <td className="row-actions" onClick={(e) => e.stopPropagation()}>
@@ -232,7 +228,7 @@ export default function HistoryTable({ memos, events }: { memos: Memo[]; events:
               </td>
             </tr>
           ))}
-          {filtered.length === 0 && (
+          {rows.length === 0 && (
             <tr><td colSpan={7} style={{ textAlign: "center", color: "var(--panel-muted)" }}>No matches.</td></tr>
           )}
         </tbody>

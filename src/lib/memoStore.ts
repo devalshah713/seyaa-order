@@ -88,7 +88,7 @@ import {
   sqlGetMemoWithEvents,
   sqlGetOrder,
   sqlListEvents,
-  sqlListMemoHistory,
+  sqlMemoHistoryPage,
   sqlListMemos,
   sqlListOpenIssues,
   sqlListOrders,
@@ -134,6 +134,13 @@ import {
   partyKindOf,
   parentKindOf,
   type PartyKind,
+  MEMO_HISTORY_CAP,
+  statusFromCounts,
+  statusLabelFromCounts,
+  type MemoHistoryFilters,
+  type MemoHistoryPage,
+  type MemoHistoryRow,
+  type MemoKindTab,
 } from "./memoFormat";
 import type { NewQuotation, Quotation, QuotationPatch } from "./quotationConfig";
 import {
@@ -527,22 +534,110 @@ export async function listMemos(): Promise<Memo[]> {
   return db.memos.slice().sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
 }
 
-// Both lists the memo history needs, from one read of the store instead of one
-// read per list. The per-list processing is the same as listMemos() and
-// listEvents() do on their own: memos normalised by readDB() then newest
-// first, events exactly as stored.
+// One page of the memo history: the newest memos that match the filters, each
+// already reduced to what its row shows, its status worked out on the server.
 //
-// This is the page the office keeps open, and the one that cost the most. On D1
-// it is two queries, and the memos come back as the columns the table shows
-// rather than as whole records, so no memo is parsed to draw a row.
-export async function listMemoHistory(): Promise<{ memos: Memo[]; events: StockEvent[] }> {
-  if (await useSql()) return sqlListMemoHistory();
+// On D1 the database narrows, counts and cuts the list; the Worker only reads
+// the page's short rows. See sqlMemoHistoryPage() for why.
+//
+// On the R2 path the document can only be read whole, so the same narrowing is
+// done here in memory with the same rules, and the status by linesFor() and
+// statusOf()'s own counts. That path runs only until the memos are in the
+// database, and it has to give the same answers while it does.
+export async function listMemoHistoryPage(f: MemoHistoryFilters): Promise<MemoHistoryPage> {
+  const cap = MEMO_HISTORY_CAP;
+  const filtered = !!(f.q || f.kind !== "all" || f.to || f.purpose || f.status || f.from || f.until);
+  const uniq = (xs: string[]) => [...new Set(xs.filter(Boolean))].sort((a, b) => a.localeCompare(b));
+
+  if (await useSql()) {
+    // One more than the page, to know whether there were more.
+    const got = await sqlMemoHistoryPage(f, cap + 1);
+    const counts: Record<MemoKindTab, number> = { all: 0, jewellery: 0, gold: 0 };
+    for (const c of got.counts) {
+      const n = Number(c.n) || 0;
+      counts.all += n;
+      counts[c.kind === "gold" ? "gold" : "jewellery"] += n;
+    }
+    const rows = got.rows.slice(0, cap).map((r): MemoHistoryRow => {
+      const kind = r.kind === "gold" ? "gold" : "jewellery";
+      const lines = Number(r.lines) || 0;
+      const settled = Number(r.settled) || 0;
+      const status = kind === "gold" ? null : statusFromCounts(settled, lines);
+      return {
+        id: String(r.id), memoNo: String(r.memo_no ?? ""), kind,
+        date: String(r.memo_date ?? ""), to: String(r.to_party ?? ""),
+        purpose: String(r.purpose ?? ""),
+        totalPcs: Number(r.total_pcs) || 0, totalFineWt: Number(r.total_fine_wt) || 0,
+        status, label: status ? statusLabelFromCounts(status, settled, lines) : "",
+      };
+    });
+    return {
+      rows, counts, cap, filtered,
+      options: { to: uniq(got.to), purpose: uniq(got.purpose) },
+      more: got.rows.length > cap,
+    };
+  }
 
   const db = await readDB();
+  const memos = db.memos.slice().sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+  // Events grouped by memo once, so each memo is matched against its own few
+  // and not against the whole list.
+  const byMemo = new Map<string, StockEvent[]>();
+  for (const e of db.events) {
+    const list = byMemo.get(e.memoId);
+    if (list) list.push(e); else byMemo.set(e.memoId, [e]);
+  }
+  const inTab = (m: Memo) =>
+    f.kind === "all" ? true : f.kind === "gold" ? m.kind === "gold" : m.kind !== "gold";
+  const needle = f.q.trim().toLowerCase();
+  const rowOf = (m: Memo): MemoHistoryRow => {
+    if (m.kind === "gold") {
+      return {
+        id: m.id, memoNo: m.memoNo, kind: "gold", date: m.date, to: m.to, purpose: m.purpose,
+        totalPcs: m.totalPcs, totalFineWt: m.totalFineWt, status: null, label: "",
+      };
+    }
+    const lines = linesFor(m.id, m.items, byMemo.get(m.id) || []);
+    const settled = lines.filter((l) => l.outcome).length;
+    const status = statusFromCounts(settled, lines.length);
+    return {
+      id: m.id, memoNo: m.memoNo, kind: "jewellery", date: m.date, to: m.to, purpose: m.purpose,
+      totalPcs: m.totalPcs, totalFineWt: m.totalFineWt,
+      status, label: statusLabelFromCounts(status, settled, lines.length),
+    };
+  };
+
+  const rows: MemoHistoryRow[] = [];
+  let more = false;
+  for (const m of memos) {
+    if (!inTab(m)) continue;
+    if (f.to && m.to !== f.to) continue;
+    if (f.purpose && m.purpose !== f.purpose) continue;
+    if (f.from && !(m.date >= f.from)) continue;
+    if (f.until && !(m.date <= f.until)) continue;
+    if (needle) {
+      const hay = [
+        m.memoNo, m.to, m.through, m.mobile, m.purpose, m.againstMemoNo || "",
+        ...m.items.map((it) => it.type),
+        ...m.items.flatMap((it) => it.stockNos),
+        ...(m.goldItems || []).map((r) => r.description),
+      ].join(" ").toLowerCase();
+      if (!hay.includes(needle)) continue;
+    }
+    const row = rowOf(m);
+    if (f.status && row.status !== f.status) continue;
+    if (rows.length === cap) { more = true; break; }
+    rows.push(row);
+  }
+  const tabbed = memos.filter(inTab);
   return {
-    // Newest first.
-    memos: db.memos.slice().sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1)),
-    events: db.events,
+    rows, cap, more, filtered,
+    counts: {
+      all: memos.length,
+      jewellery: memos.filter((m) => m.kind !== "gold").length,
+      gold: memos.filter((m) => m.kind === "gold").length,
+    },
+    options: { to: uniq(tabbed.map((m) => m.to)), purpose: uniq(tabbed.map((m) => m.purpose)) },
   };
 }
 
