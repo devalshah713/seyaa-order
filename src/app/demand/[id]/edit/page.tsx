@@ -1,4 +1,5 @@
 import { notFound } from "next/navigation";
+import ReadError from "@/components/ReadError";
 import { getDemand } from "@/lib/demandStore";
 import DemandForm from "../../new/DemandForm";
 
@@ -7,7 +8,13 @@ export const metadata = { title: "Edit Diamond Demand — Seyaa Solitaire" };
 
 export default async function EditDemandPage(props: { params: Promise<{ id: string }> }) {
   const params = await props.params;
-  const d = await getDemand(params.id).catch(() => null);
+  // A record that is not there is a 404; one that could not be read says why.
+  let d: Awaited<ReturnType<typeof getDemand>> = null;
+  try {
+    d = await getDemand(params.id);
+  } catch (err) {
+    return <ReadError what="demand" error={err} back={{ href: "/demand", label: "← Demands" }} />;
+  }
   if (!d) notFound();
 
   return (

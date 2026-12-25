@@ -1,4 +1,5 @@
 import Link from "next/link";
+import ReadError from "@/components/ReadError";
 import { notFound } from "next/navigation";
 import DemandSheetView from "@/components/DemandSheetView";
 import { getDemand } from "@/lib/demandStore";
@@ -13,7 +14,13 @@ export default async function DemandViewPage(props: {
 }) {
   const searchParams = await props.searchParams;
   const params = await props.params;
-  const demand = await getDemand(params.id).catch(() => null);
+  // A record that is not there is a 404; one that could not be read says why.
+  let demand: Awaited<ReturnType<typeof getDemand>> = null;
+  try {
+    demand = await getDemand(params.id);
+  } catch (err) {
+    return <ReadError what="demand" error={err} back={{ href: "/demand", label: "← Demands" }} />;
+  }
   if (!demand) notFound();
 
   // ?pdf=1 hides the action bar, so what is printed is the demand and nothing

@@ -1,4 +1,5 @@
 import { notFound } from "next/navigation";
+import ReadError from "@/components/ReadError";
 import { getPdSheet } from "@/lib/pdStore";
 import PdForm from "../../new/PdForm";
 
@@ -7,7 +8,13 @@ export const metadata = { title: "Edit PD Sheet — Seyaa Solitaire" };
 
 export default async function EditPdPage(props: { params: Promise<{ id: string }> }) {
   const params = await props.params;
-  const s = await getPdSheet(params.id).catch(() => null);
+  // A record that is not there is a 404; one that could not be read says why.
+  let s: Awaited<ReturnType<typeof getPdSheet>> = null;
+  try {
+    s = await getPdSheet(params.id);
+  } catch (err) {
+    return <ReadError what="PD sheet" error={err} back={{ href: "/pd", label: "← PD Sheets" }} />;
+  }
   if (!s) notFound();
 
   return (

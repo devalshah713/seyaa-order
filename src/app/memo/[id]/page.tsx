@@ -1,4 +1,5 @@
 import Link from "next/link";
+import ReadError from "@/components/ReadError";
 import { notFound } from "next/navigation";
 import MemoSheet from "@/components/MemoSheet";
 import { getMemoWithEvents } from "@/lib/memoStore";
@@ -15,7 +16,13 @@ export default async function MemoViewPage(props: {
 }) {
   const searchParams = await props.searchParams;
   const params = await props.params;
-  const found = await getMemoWithEvents(params.id).catch(() => null);
+  // A record that is not there is a 404; one that could not be read says why.
+  let found: Awaited<ReturnType<typeof getMemoWithEvents>> = null;
+  try {
+    found = await getMemoWithEvents(params.id);
+  } catch (err) {
+    return <ReadError what="memo" error={err} back={{ href: "/memo", label: "← Memo History" }} />;
+  }
   if (!found) notFound();
   const { memo, events } = found;
   // Gold moves by weight, so the piece-by-piece return tracking only applies

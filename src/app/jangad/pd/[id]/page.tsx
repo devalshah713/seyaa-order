@@ -1,4 +1,5 @@
 import Link from "next/link";
+import ReadError from "@/components/ReadError";
 import { notFound } from "next/navigation";
 import PdSheetView from "@/components/PdSheetView";
 import { getPdSheet } from "@/lib/pdStore";
@@ -18,7 +19,13 @@ export const metadata = { title: "PD Sheet — Seyaa Solitaire" };
 // working on.
 export default async function JangadPdView(props: { params: Promise<{ id: string }> }) {
   const params = await props.params;
-  const sheet = await getPdSheet(params.id).catch(() => null);
+  // A record that is not there is a 404; one that could not be read says why.
+  let sheet: Awaited<ReturnType<typeof getPdSheet>> = null;
+  try {
+    sheet = await getPdSheet(params.id);
+  } catch (err) {
+    return <ReadError what="PD sheet" error={err} back={{ href: "/jangad", label: "← Jangad" }} />;
+  }
   if (!sheet) notFound();
 
   const photoUrl = photoSrc(sheet.photoPath);

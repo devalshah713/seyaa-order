@@ -1,4 +1,5 @@
 import Link from "next/link";
+import ReadError from "@/components/ReadError";
 import { notFound } from "next/navigation";
 import { getQuotation } from "@/lib/memoStore";
 import { loadPrices } from "@/lib/priceStore";
@@ -35,7 +36,13 @@ function Row({ label, value }: { label: string; value?: string | number }) {
 
 export default async function QuotationPage(props: { params: Promise<{ id: string }> }) {
   const params = await props.params;
-  const quotation = await getQuotation(params.id).catch(() => null);
+  // A record that is not there is a 404; one that could not be read says why.
+  let quotation: Awaited<ReturnType<typeof getQuotation>> = null;
+  try {
+    quotation = await getQuotation(params.id);
+  } catch (err) {
+    return <ReadError what="quotation" error={err} back={{ href: "/orders/quotations", label: "← Quotations" }} />;
+  }
   if (!quotation) notFound();
 
   // Only the owner approves and prices, and the route behind the panel refuses

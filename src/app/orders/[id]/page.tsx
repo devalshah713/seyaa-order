@@ -1,4 +1,5 @@
 import Link from "next/link";
+import ReadError from "@/components/ReadError";
 import { notFound } from "next/navigation";
 import { getOrder, listPartyNames } from "@/lib/memoStore";
 import { currentSession } from "@/lib/currentUser";
@@ -35,7 +36,13 @@ function Row({ label, value }: { label: string; value?: string | number }) {
 
 export default async function OrderPage(props: { params: Promise<{ id: string }> }) {
   const params = await props.params;
-  const order = await getOrder(params.id).catch(() => null);
+  // A record that is not there is a 404; one that could not be read says why.
+  let order: Awaited<ReturnType<typeof getOrder>> = null;
+  try {
+    order = await getOrder(params.id);
+  } catch (err) {
+    return <ReadError what="order" error={err} back={{ href: "/orders", label: "← All orders" }} />;
+  }
   if (!order) notFound();
 
   const session = await currentSession();
